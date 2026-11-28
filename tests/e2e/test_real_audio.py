@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from typing import TYPE_CHECKING
+
+import pytest
 
 from tests.e2e.conftest import build_harness, recognized_texts, run_session
 
@@ -17,7 +20,11 @@ if TYPE_CHECKING:
 
     from dictation import AudioCapturePort, FileAudioCapture
 
-# 長文の session_end が届く最悪の時刻 = 録音が止まる上限 + 進行中のMAI送信の最大待ち。
+# 長文の session_end が届く最悪の時刻 = 録音が止まる上限 + 停止時に送信待ちの区間の
+# 送信。
+# 区間の切り出しは送信を待たないため、停止時点で未送信の区間が複数残りうる。ふつうは
+# 1区間あたり1〜2.5秒で、残りの全区間の送信をタイムアウト1回分の待ちに収める
+# (自動リトライが走るほどの通信障害は想定しない)。
 _LONG_MAX_SESSION_SEC = 30
 _LONG_MAI_TIMEOUT_SEC = 15.0
 
@@ -33,6 +40,7 @@ class TestRealAudio:
         events = await run_session(file_capture("01_normal_speech.wav"))
 
         assert [e["event"] for e in events][-1] == "session_end"
+        assert json.loads(events[-1]["data"])["stalled"] is False
         texts = recognized_texts(events)
         assert texts, "recognized イベントが1件も届かなかった"
         print(f"\n[認識結果] {' / '.join(texts)}")
@@ -101,10 +109,12 @@ class TestRealAudio:
     async def test_no_utterance_is_lost_when_flush_overlaps_next_utterance(
         self, file_capture: Callable[[str], FileAudioCapture]
     ) -> None:
-        """02: flushのHTTP応答待ち中に次の発話が始まっても、両方の発話が残る
+        """02: 1つ目の区間の送信中に次の発話が始まっても、両方の発話が残る
 
         発話の切れ目は1箇所(実測1.15秒)。`segment_silence_sec` を0.5秒にして
-        1つ目の直後にflushさせると、MAIの応答(1〜2.5秒)が返る前に2つ目が始まる。
+        1つ目の直後に区間を切り出させると、MAIの応答(1〜2.5秒)が返る前に2つ目が
+        始まり、録音中に2つ目の区間も切り出される。切り出しは送信を待たないので、
+        2つ目は1つ目の送信の成功を待って送られる。
         「flushが上書きされた発話開始位置を使って前の発話を消す」既知バグの回帰確認。
         """
         events = await run_session(
@@ -135,6 +145,14 @@ class TestRealAudio:
         assert events[-1]["event"] == "session_end"
         assert not recognized_texts(events), "無音でrecognizedが発生した(誤検知)"
 
+    @pytest.mark.skipif(
+        sys.platform != "linux",
+        reason=(
+            "デバイスを壊す手段が ALSA_CONFIG_PATH (Linux の ALSA) で、"
+            "macOS の CoreAudio には効かない。error 配信の経路は単体テスト "
+            "test_stream_open_failure_broadcasts_error で確かめる"
+        ),
+    )
     async def test_missing_audio_device_broadcasts_error(
         self, broken_audio_capture: AudioCapturePort
     ) -> None:
@@ -159,7 +177,7 @@ class TestRealAudio:
             await asyncio.sleep(_TOGGLE_INTERVAL_SEC)
             await harness.service.stop_session()
             await asyncio.sleep(_TOGGLE_INTERVAL_SEC)
-        await harness.transcription_queue.shutdown(timeout=harness.mai_timeout_sec)
+        await harness.transcription_runner.shutdown(timeout=harness.mai_timeout_sec)
 
         events = []
         while not harness.events_queue.empty():

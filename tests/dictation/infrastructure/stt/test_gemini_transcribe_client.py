@@ -4,7 +4,11 @@ import asyncio
 import time
 from unittest.mock import MagicMock, patch
 
+import httpx
+from google.genai import errors
+
 from dictation.domain.events import RecognizedEvent, SttEvent
+from dictation.domain.stt_settings import SttRetryPolicy
 from dictation.infrastructure.stt.gemini_transcribe_client import (
     GeminiTranscribeClient,
 )
@@ -33,11 +37,18 @@ def _make_client(
             project="proj",
             location="us",
             language_code="ja-JP",
-            timeout_sec=timeout_sec,
+            timeout_sec_fn=lambda: timeout_sec,
+            retry_policy_fn=lambda: SttRetryPolicy(max_retries=0),
             sample_rate=_SAMPLE_RATE,
             latency_hook=hook,
         )
     return client, client_cls, sa
+
+
+async def _finish(client: GeminiTranscribeClient) -> None:
+    """停止時の流れ (最後の区間を final=True で切り出し → stop) を再現する。"""
+    await client.flush(trim_before_sample=None, final=True)
+    await client.stop()
 
 
 class TestRequest:
@@ -49,7 +60,7 @@ class TestRequest:
         await client.start()
         client.feed_audio(_PCM)
 
-        await client.stop()
+        await _finish(client)
 
         kwargs = sdk.models.generate_content.call_args.kwargs
         assert kwargs["model"] == "gemini-3.5-transcribe"
@@ -79,7 +90,7 @@ class TestRequest:
         await client.start()
         client.feed_audio(_PCM)
 
-        await client.stop()
+        await _finish(client)
 
         assert queue.empty()
 
@@ -94,7 +105,7 @@ class TestLatencyHook:
         await client.start()
         client.feed_audio(_PCM)
 
-        await client.stop()
+        await _finish(client)
 
         kwargs = hook.on_stt_completed.call_args.kwargs
         assert kwargs["engine"] == "gemini"
@@ -111,6 +122,7 @@ class TestLatencyHook:
         client.feed_audio(_PCM)
 
         await client.flush(trim_before_sample=None)
+        await client.stop()
 
         kwargs = hook.on_stt_completed.call_args.kwargs
         assert kwargs["phase"] == "flush"
@@ -127,9 +139,9 @@ class TestLatencyHook:
         await client.start()
         client.feed_audio(_PCM)
 
-        await client.stop()
+        await _finish(client)
 
-        assert queue.get_nowait().text == "結果"
+        assert queue.get_nowait() == RecognizedEvent(text="結果", chunk_index=0)
 
     async def test_notified_on_timeout(self) -> None:
         hook = MagicMock()
@@ -143,6 +155,32 @@ class TestLatencyHook:
         await client.start()
         client.feed_audio(_PCM)
 
-        await client.stop()
+        await _finish(client)
 
         assert hook.on_stt_completed.call_args.kwargs["succeeded"] is False
+
+
+class TestClassifyError:
+    """google-genai / httpx の実際の例外クラスで分類を確かめる。"""
+
+    def test_api_errors_are_http_with_code(self) -> None:
+        client, _, _ = _make_client()
+        body = {"error": {"code": 0, "message": "m", "status": "S"}}
+
+        assert client._classify_error(errors.ClientError(401, body)) == ("http", 401)
+        assert client._classify_error(errors.ClientError(429, body)) == ("http", 429)
+        assert client._classify_error(errors.ServerError(503, body)) == ("http", 503)
+
+    def test_transport_errors_are_network(self) -> None:
+        client, _, _ = _make_client()
+
+        assert client._classify_error(
+            httpx.ConnectError("SSL: UNEXPECTED_EOF_WHILE_READING")
+        ) == ("network", None)
+        assert client._classify_error(httpx.ReadTimeout("read")) == ("network", None)
+
+    def test_timeout_and_unknown(self) -> None:
+        client, _, _ = _make_client()
+
+        assert client._classify_error(TimeoutError()) == ("timeout", None)
+        assert client._classify_error(ValueError("x")) == ("other", None)

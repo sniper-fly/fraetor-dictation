@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock
 
 from dictation.application.app_state import AppState
@@ -15,11 +15,18 @@ from dictation.application.recording_session_service import (
 )
 from dictation.application.segment_accumulator import SegmentAccumulator
 from dictation.application.stt_event_relay import SttEventRelay
-from dictation.application.transcription_queue import TranscriptionQueue
+from dictation.application.transcription_job_runner import TranscriptionJobRunner
 from dictation.domain.events import RecognizedEvent
 from dictation.domain.ports import SttCapabilities, SttEnginePort
+from dictation.domain.stt_settings import SttRetryPolicy
 from dictation.infrastructure.messaging.sse_broadcaster import SSEBroadcaster
+from dictation.infrastructure.stt.batch_wav_engine import BatchWavSttEngine
 from tests.fakes import NoOpSessionFinalizationHook
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from dictation.domain.events import SttEvent
 
 _MAX_DURATION_SEC = 600
 _SILENCE_TIMEOUT_SEC = 120
@@ -32,11 +39,12 @@ def _make_service(
     post_processing: bool = False,
     stt_start_side_effect: Exception | None = None,
     audio_start_side_effect: Exception | None = None,
+    engine_factory: Callable[[asyncio.Queue[SttEvent]], SttEnginePort] | None = None,
 ) -> tuple[
     RecordingSessionService,
     AppState,
     MagicMock,
-    TranscriptionQueue,
+    TranscriptionJobRunner,
     NoOpSessionFinalizationHook,
 ]:
     app_state = AppState(broadcaster=SSEBroadcaster())
@@ -44,6 +52,7 @@ def _make_service(
     mock_stt = MagicMock(spec=SttEnginePort)
     mock_stt.start = AsyncMock(side_effect=stt_start_side_effect)
     mock_stt.stop = AsyncMock()
+    mock_stt.is_stalled = False
     mock_stt.feed_audio = MagicMock()
     mock_stt.capabilities = SttCapabilities(
         streaming=not post_processing, post_processing=post_processing
@@ -59,32 +68,36 @@ def _make_service(
     # 発火しない閾値を渡して切り離す (検証は
     # tests/dictation/application/test_audio_pipeline_coordinator.py)。
     audio_pipeline = AudioPipelineCoordinator(
-        mock_audio, lambda _q: mock_stt, lambda: mock_vad, lambda: 3600.0
+        mock_audio,
+        engine_factory or (lambda _q: mock_stt),
+        lambda: mock_vad,
+        lambda: 3600.0,
     )
     accumulator = SegmentAccumulator(app_state.broadcaster)
     event_relay = SttEventRelay(app_state, accumulator)
     hook = NoOpSessionFinalizationHook()
-    transcription_queue = TranscriptionQueue(app_state, accumulator, hook)
-    transcription_queue.start()
+    transcription_runner = TranscriptionJobRunner(
+        app_state, accumulator, hook, retained_sessions_fn=lambda: 4
+    )
     silence_sec_holder = {"value": silence_timeout_sec}
     duration_sec_holder = {"value": max_duration_sec}
     service = RecordingSessionService(
         app_state,
         audio_pipeline,
         event_relay,
-        transcription_queue,
+        transcription_runner,
         max_session_duration_sec_fn=lambda: duration_sec_holder["value"],
         silence_timeout_sec_fn=lambda: silence_sec_holder["value"],
     )
     service._duration_sec_holder = duration_sec_holder  # type: ignore[attr-defined]
     service._silence_sec_holder = silence_sec_holder  # type: ignore[attr-defined]
-    return service, app_state, mock_stt, transcription_queue, hook
+    return service, app_state, mock_stt, transcription_runner, hook
 
 
 class TestStartSession:
     async def test_creates_session_with_correct_fields(self) -> None:
         """セッション開始 → RecordingSession 作成"""
-        service, app_state, _, queue, _hook = _make_service()
+        service, app_state, _, runner, _hook = _make_service()
 
         await service.start_session()
 
@@ -94,10 +107,10 @@ class TestStartSession:
         assert session.segments == []
 
         await service.stop_session()
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)
 
     async def test_broadcasts_recording_started(self) -> None:
-        service, app_state, _, queue, _hook = _make_service()
+        service, app_state, _, runner, _hook = _make_service()
         sub = app_state.broadcaster.subscribe()
 
         await service.start_session()
@@ -107,10 +120,10 @@ class TestStartSession:
         assert json.loads(msg["data"])["recording"] is True
 
         await service.stop_session()
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)
 
     async def test_ignores_start_when_already_recording(self) -> None:
-        service, _, mock_stt, queue, _hook = _make_service()
+        service, _, mock_stt, runner, _hook = _make_service()
         await service.start_session()
         mock_stt.start.reset_mock()
 
@@ -119,10 +132,10 @@ class TestStartSession:
         mock_stt.start.assert_not_called()
 
         await service.stop_session()
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)
 
     async def test_records_target_pane_id_when_herdr_requested(self) -> None:
-        service, app_state, _, queue, _hook = _make_service()
+        service, app_state, _, runner, _hook = _make_service()
 
         await service.start_session(target_pane_id="w1:p1", herdr_requested=True)
 
@@ -131,10 +144,10 @@ class TestStartSession:
         assert session.target_pane_id == "w1:p1"
 
         await service.stop_session()
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)
 
     async def test_broadcasts_target_pane_id_and_herdr_requested(self) -> None:
-        service, app_state, _, queue, _hook = _make_service()
+        service, app_state, _, runner, _hook = _make_service()
         sub = app_state.broadcaster.subscribe()
 
         await service.start_session(
@@ -150,14 +163,14 @@ class TestStartSession:
         assert data["herdr_requested"] is True
 
         await service.stop_session()
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)
 
     async def test_broadcasts_no_target_pane_id_for_plain_start(self) -> None:
         """既存の引数なし呼び出しの回帰確認。
 
         target_pane_id/herdr_requestedは既定値のままになる。
         """
-        service, app_state, _, queue, _hook = _make_service()
+        service, app_state, _, runner, _hook = _make_service()
         sub = app_state.broadcaster.subscribe()
 
         await service.start_session()
@@ -169,13 +182,15 @@ class TestStartSession:
         assert data["herdr_requested"] is False
 
         await service.stop_session()
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)
 
 
 class TestStopSession:
     async def test_stops_recording_immediately_without_waiting_for_stt(self) -> None:
         """stop_sessionはSTT完了を待たず即座に返る"""
-        service, app_state, mock_stt, queue, _hook = _make_service(post_processing=True)
+        service, app_state, mock_stt, runner, _hook = _make_service(
+            post_processing=True
+        )
         await service.start_session()
         stt_stop_proceed = asyncio.Event()
 
@@ -190,18 +205,18 @@ class TestStopSession:
         assert app_state.current_session is None
 
         stt_stop_proceed.set()
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)
 
     async def test_stop_when_not_recording_is_noop(self) -> None:
-        service, app_state, _, queue, _hook = _make_service()
+        service, app_state, _, runner, _hook = _make_service()
 
         await service.stop_session()
 
         assert app_state.recording is False
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)
 
     async def test_broadcasts_status_recording_false(self) -> None:
-        service, app_state, _, queue, _hook = _make_service()
+        service, app_state, _, runner, _hook = _make_service()
         await service.start_session()
         sub = app_state.broadcaster.subscribe()
 
@@ -216,10 +231,10 @@ class TestStopSession:
         assert data["recording"] is False
         assert data["herdr_send_confirmed"] is False
 
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)
 
     async def test_broadcasts_session_id_and_herdr_send_confirmed_on_stop(self) -> None:
-        service, app_state, _, queue, _hook = _make_service()
+        service, app_state, _, runner, _hook = _make_service()
         await service.start_session()
         session_id = app_state.current_session.id  # type: ignore[union-attr]
         sub = app_state.broadcaster.subscribe()
@@ -234,93 +249,83 @@ class TestStopSession:
         assert data["session_id"] == session_id
         assert data["herdr_send_confirmed"] is True
 
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)
 
     async def test_timed_out_flag_reaches_finalized_session(self) -> None:
-        service, _app_state, _, queue, hook = _make_service()
+        service, _app_state, _, runner, hook = _make_service()
         await service.start_session()
 
         await service.stop_session(timed_out=True)
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)
 
         assert hook.calls[-1][2] is True
 
-    async def test_enqueues_transcription_job_on_stop(self) -> None:
-        """停止時に文字起こしジョブがキューに投入され、非同期に処理される"""
-        service, app_state, _, queue, hook = _make_service()
+    async def test_submits_transcription_job_on_stop(self) -> None:
+        """停止時に文字起こしジョブがランナーに投入され、非同期に処理される"""
+        service, app_state, _, runner, hook = _make_service()
         await service.start_session()
 
         await service.stop_session()
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)
 
         assert len(hook.calls) == 1
         assert app_state.current_session is None
 
-    async def test_recognized_events_reach_pending_session_after_queue_processing(
+    async def test_recognized_events_reach_pending_session_after_job_processing(
         self,
     ) -> None:
-        service, _app_state, _, queue, hook = _make_service()
+        service, _app_state, _, runner, hook = _make_service()
         await service.start_session()
 
         event_queue = service._audio_pipeline.event_queue
         assert event_queue is not None
-        event_queue.put_nowait(RecognizedEvent(text="テスト"))
+        event_queue.put_nowait(RecognizedEvent(text="テスト", chunk_index=0))
         await asyncio.sleep(0.05)
 
         await service.stop_session()
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)
 
         assert hook.calls[-1][0].full_text == "テスト"
 
-    async def test_stop_waits_for_in_flight_flush_before_enqueueing(self) -> None:
-        """無音区切りのflushが進行中にstop_sessionが呼ばれても、flushの
-        完了を待ってからTranscriptionQueueへジョブを投入する。
-
-        待たずに投入すると、TranscriptionQueue側のdrain()がevent_queueへの
-        recognized到着より先に走ってしまい、flush中の発話テキストが
-        欠落する (`AudioPipelineCoordinator.stop()`の`_flush_lock`待ちが、
-        `RecordingSessionService`経由の統合フローでも効いているかの検証)。
+    async def test_stop_does_not_wait_for_sending_and_job_collects_result(
+        self,
+    ) -> None:
+        """区間の送信中に停止しても停止は送信を待たず、送信の結果はジョブの
+        処理 (STT の stop() が送信の決着を待つ) で確定テキストに含まれる。
         """
-        service, _app_state, mock_stt, queue, hook = _make_service()
+        engines: list[_ScriptedEngine] = []
+
+        def factory(queue: asyncio.Queue[SttEvent]) -> SttEnginePort:
+            engines.append(_ScriptedEngine(queue, [(0.2, "発話1")]))
+            return engines[-1]
+
+        service, _app_state, _, runner, hook = _make_service(engine_factory=factory)
         await service.start_session()
+        coordinator = service._audio_pipeline
+        cast("MagicMock", coordinator._vad).last_speech_start_sample = 0
+        coordinator._on_audio_chunk(_PCM)
+        await coordinator._flush_segment()  # 区間0の送信が始まる
 
-        event_queue = service._audio_pipeline.event_queue
-        assert event_queue is not None
+        await asyncio.wait_for(service.stop_session(), timeout=0.1)
+        await runner.shutdown(timeout=1)
 
-        async def slow_flush(*, trim_before_sample: int | None) -> None:
-            await asyncio.sleep(0.05)
-            event_queue.put_nowait(RecognizedEvent(text="発話1"))
-
-        mock_stt.flush = AsyncMock(side_effect=slow_flush)
-
-        cast("MagicMock", service._audio_pipeline._vad).last_speech_start_sample = 1000
-        service._audio_pipeline._on_audio_chunk(b"chunk")
-        flush_task = asyncio.create_task(service._audio_pipeline._flush_segment())
-        await asyncio.sleep(0)  # flushがロックを取得しHTTP応答待ちに入るまで進める
-
-        await service.stop_session()
-        await queue.shutdown(timeout=1)
-
-        assert hook.calls[-1][0].full_text == "発話1", (
-            "flush完了を待たずにenqueueすると、drain()がこのテキストを取りこぼす"
-        )
-        await flush_task
+        assert hook.calls[-1][0].full_text == "発話1"
 
 
 class TestSttEventProcessing:
     async def test_full_text_assembled_from_segments(self) -> None:
         """全セグメントのテキスト結合"""
-        service, _app_state, _, queue, hook = _make_service()
+        service, _app_state, _, runner, hook = _make_service()
         await service.start_session()
 
         event_queue = service._audio_pipeline.event_queue
         assert event_queue is not None
-        event_queue.put_nowait(RecognizedEvent(text="こんにちは。"))
-        event_queue.put_nowait(RecognizedEvent(text="お元気ですか。"))
+        event_queue.put_nowait(RecognizedEvent(text="こんにちは。", chunk_index=0))
+        event_queue.put_nowait(RecognizedEvent(text="お元気ですか。", chunk_index=1))
         await asyncio.sleep(0.05)
 
         await service.stop_session()
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)
 
         assert hook.calls[-1][0].full_text == "こんにちは。お元気ですか。"
 
@@ -336,7 +341,7 @@ class TestIncrementalSegments:
         self,
     ) -> None:
         """録音中の flush 結果が、到着順にセグメントとして追記・配信される。"""
-        service, app_state, _stt, queue, hook = _make_service()
+        service, app_state, _stt, runner, hook = _make_service()
         recognized: list[dict[str, object]] = []
         subscriber = app_state.broadcaster.subscribe()
         await service.start_session()
@@ -345,8 +350,8 @@ class TestIncrementalSegments:
         assert event_queue is not None
         # flush が recognized を投入する状況を再現する (STT 側の送信は
         # tests/.../test_mai_transcribe_client.py で検証済み)
-        for text in ("1つ目。", "2つ目。", "3つ目。"):
-            event_queue.put_nowait(RecognizedEvent(text=text))
+        for i, text in enumerate(("1つ目。", "2つ目。", "3つ目。")):
+            event_queue.put_nowait(RecognizedEvent(text=text, chunk_index=i))
             await asyncio.sleep(0.01)
 
         session = app_state.current_session
@@ -364,63 +369,73 @@ class TestIncrementalSegments:
         )
 
         await service.stop_session()
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)
 
         assert hook.calls[-1][0].full_text == "1つ目。2つ目。3つ目。"
 
-    async def test_concurrent_flushes_preserve_order_end_to_end(self) -> None:
-        """発話1(処理が遅いflush)の最中に発話2の無音区切りが来ても、
-        flush呼び出し順(=発話順)でセグメントが確定する。
+    async def test_slow_first_segment_keeps_order_end_to_end(self) -> None:
+        """発話1の送信が遅く、発話2の送信がすぐ返る場合でも、区間順
+        (=発話順) でセグメントが確定する。
 
-        `test_audio_pipeline_coordinator.py::test_concurrent_flushes_are_serialized`
-        はflush呼び出し引数(trim_before_sample)の直列化のみを検証している。
-        ここでは`_flush_lock`の直列化がSegmentAccumulatorまで正しく伝播し、
-        最終的なfull_text/セグメント順序が「後から終わった短い発話が先に
-        確定する」形で崩れないことを確認する。
+        区間の切り出しは送信を待たないため、順序はエンジンの直列送信
+        (前の区間が成功するまで後ろを送らない) が守る。その順序が
+        SegmentAccumulator まで伝わり、full_text が崩れないことを確認する。
         """
-        service, app_state, mock_stt, queue, hook = _make_service()
+        engines: list[_ScriptedEngine] = []
+
+        def factory(queue: asyncio.Queue[SttEvent]) -> SttEnginePort:
+            engines.append(_ScriptedEngine(queue, [(0.1, "発話1"), (0, "発話2")]))
+            return engines[-1]
+
+        service, app_state, _, runner, hook = _make_service(engine_factory=factory)
         await service.start_session()
-
-        event_queue = service._audio_pipeline.event_queue
-        assert event_queue is not None
         coordinator = service._audio_pipeline
-        call_count = 0
+        vad = cast("MagicMock", coordinator._vad)
 
-        async def flush(*, trim_before_sample: int | None) -> str:
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                # 発話1: 処理(HTTP応答)が遅い長い発話を想定
-                await asyncio.sleep(0.05)
-                event_queue.put_nowait(RecognizedEvent(text="発話1"))
-                return "発話1"
-            # 発話2: 即座に応答が返る短い発話を想定
-            event_queue.put_nowait(RecognizedEvent(text="発話2"))
-            return "発話2"
-
-        mock_stt.flush = AsyncMock(side_effect=flush)
-
-        cast("MagicMock", coordinator._vad).last_speech_start_sample = 1000
-        coordinator._on_audio_chunk(b"chunk-a")
-        first_flush = asyncio.create_task(coordinator._flush_segment())
-        await asyncio.sleep(0)  # 1回目がロックを取得しHTTP応答待ちに入るまで進める
-
-        cast("MagicMock", coordinator._vad).last_speech_start_sample = 5000
-        coordinator._on_audio_chunk(b"chunk-b")
-        second_flush = asyncio.create_task(coordinator._flush_segment())
-
-        await asyncio.gather(first_flush, second_flush)
-        await asyncio.sleep(0.01)
+        vad.last_speech_start_sample = 0
+        coordinator._on_audio_chunk(_PCM)
+        await coordinator._flush_segment()
+        vad.last_speech_start_sample = len(_PCM) // 2
+        coordinator._on_audio_chunk(_PCM)
+        await coordinator._flush_segment()
+        await asyncio.sleep(0.3)
 
         session = app_state.current_session
         assert session is not None
         assert [s.text for s in session.segments] == ["発話1", "発話2"], (
-            "直列化が効いていなければ発話2が先に確定してしまう"
+            "直列送信が効いていなければ発話2が先に確定してしまう"
         )
 
         await service.stop_session()
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)
         assert hook.calls[-1][0].full_text == "発話1発話2"
+
+
+_PCM = b"\x01\x00" * 10
+
+
+class _ScriptedEngine(BatchWavSttEngine):
+    """送信ごとに (待ち秒, テキスト) の台本どおりに応答する偽エンジン。"""
+
+    def __init__(
+        self, queue: asyncio.Queue[SttEvent], script: list[tuple[float, str]]
+    ) -> None:
+        super().__init__(
+            queue,
+            timeout_sec_fn=lambda: 10,
+            retry_policy_fn=SttRetryPolicy,
+            sample_rate=16000,
+        )
+        self._script = script
+
+    @property
+    def engine_name(self) -> str:
+        return "scripted"
+
+    def _transcribe_sync(self, wav_bytes: bytes) -> str:
+        delay, text = self._script.pop(0)
+        time.sleep(delay)
+        return text
 
 
 class TestSessionTimeout:
@@ -430,7 +445,7 @@ class TestSessionTimeout:
 
     async def test_auto_stops_after_max_duration(self) -> None:
         """最大セッション時間経過 → 超過時は自動で録音停止"""
-        service, app_state, mock_stt, queue, _hook = _make_service(
+        service, app_state, mock_stt, runner, _hook = _make_service(
             max_duration_sec=0.05, silence_timeout_sec=10
         )
 
@@ -443,11 +458,11 @@ class TestSessionTimeout:
         assert app_state.current_session is None
         mock_stt.stop.assert_called_once()
 
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)
 
     async def test_auto_stops_after_silence_timeout(self) -> None:
         """発話なしのまま silence_timeout_sec 経過 → 自動で録音停止"""
-        service, app_state, _, queue, _hook = _make_service(
+        service, app_state, _, runner, _hook = _make_service(
             max_duration_sec=10, silence_timeout_sec=0.05
         )
 
@@ -459,7 +474,7 @@ class TestSessionTimeout:
         assert app_state.recording is False
         assert app_state.current_session is None
 
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)
 
     async def test_next_session_uses_updated_timeout(self) -> None:
         """設定変更は次の `start_session()` から反映される。
@@ -468,7 +483,7 @@ class TestSessionTimeout:
         0.05秒へ縮める。1回目は停止せず、停止後に開始した2回目だけが
         新しい値でタイムアウトすることを確認する。
         """
-        service, app_state, _, queue, _hook = _make_service(
+        service, app_state, _, runner, _hook = _make_service(
             max_duration_sec=600, silence_timeout_sec=120
         )
         await service.start_session()
@@ -483,13 +498,13 @@ class TestSessionTimeout:
 
         assert app_state.recording is False
 
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)
 
 
 class TestSessionStartFailure:
     async def test_stt_failure_aborts_session(self) -> None:
         """STT開始失敗時はセッションを中止する"""
-        service, app_state, _, queue, _hook = _make_service(
+        service, app_state, _, runner, _hook = _make_service(
             stt_start_side_effect=RuntimeError("Auth failed")
         )
 
@@ -498,10 +513,10 @@ class TestSessionStartFailure:
         assert app_state.recording is False
         assert app_state.current_session is None
 
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)
 
     async def test_stt_failure_broadcasts_error(self) -> None:
-        service, app_state, _, queue, _hook = _make_service(
+        service, app_state, _, runner, _hook = _make_service(
             stt_start_side_effect=RuntimeError("Auth failed")
         )
         sub = app_state.broadcaster.subscribe()
@@ -515,11 +530,11 @@ class TestSessionStartFailure:
         assert len(error_msgs) == 1
         assert "失敗" in json.loads(error_msgs[0]["data"])["message"]
 
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)
 
     async def test_stream_open_failure_aborts_session(self) -> None:
         """ストリームを開けない場合はセッションを中止する"""
-        service, app_state, _, queue, _hook = _make_service(
+        service, app_state, _, runner, _hook = _make_service(
             audio_start_side_effect=RuntimeError("No audio device")
         )
 
@@ -528,21 +543,43 @@ class TestSessionStartFailure:
         assert app_state.recording is False
         assert app_state.current_session is None
 
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)
+
+    async def test_stream_open_failure_broadcasts_error(self) -> None:
+        """ストリームを開けない場合は error を配信する
+
+        実デバイスを壊して確かめる E2E は ALSA を使うため Linux でしか動かない。
+        経路そのものはここで偽のキャプチャを使って確かめる。
+        """
+        service, app_state, _, runner, _hook = _make_service(
+            audio_start_side_effect=RuntimeError("No audio device")
+        )
+        sub = app_state.broadcaster.subscribe()
+
+        await service.start_session()
+
+        messages = []
+        while not sub.empty():
+            messages.append(sub.get_nowait())
+        error_msgs = [m for m in messages if m["event"] == "error"]
+        assert len(error_msgs) == 1
+        assert "失敗" in json.loads(error_msgs[0]["data"])["message"]
+
+        await runner.shutdown(timeout=1)
 
 
 class TestConcurrentStartStop:
     """stop_session中にstart_sessionが呼ばれた場合の振る舞いテスト。
 
-    文字起こし処理はTranscriptionQueueに委譲されるため、stop_sessionは
+    文字起こし処理はTranscriptionJobRunnerに委譲されるため、stop_sessionは
     STT完了を待たずに即座に返る。これによりstop直後のstartがブロック
-    されないことを検証する (キュー化の主目的)。
+    されないことを検証する (ジョブ委譲の主目的)。
     """
 
     async def test_start_does_not_wait_for_transcription_to_complete(self) -> None:
         """stop_session中のSTT API呼び出しが長時間かかっても、
         start_sessionは待たされず即座に次のセッションを開始できる。"""
-        service, app_state, mock_stt, queue, hook = _make_service(post_processing=True)
+        service, app_state, mock_stt, runner, hook = _make_service(post_processing=True)
         await service.start_session()
 
         assert app_state.current_session is not None
@@ -570,18 +607,17 @@ class TestConcurrentStartStop:
 
         stt_stop_proceed.set()
         await service.stop_session()
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)
 
-        pending_ids = [session.id for session, _, _ in hook.calls]
-        assert pending_ids == [first_session_id, second_session_id], (
-            "後発(second)が先にキュー投入されても、両セッションが取り違え・"
-            "欠落せず投入順(=録音開始順)で残る"
+        pending_ids = {session.id for session, _, _ in hook.calls}
+        assert pending_ids == {first_session_id, second_session_id}, (
+            "両セッションが取り違え・欠落せず、それぞれ確定する"
         )
 
-    async def test_three_sessions_queued_while_first_still_processing(self) -> None:
-        """1件目がキューで処理中の間に2件目・3件目まで開始/停止しても、
-        3セッションとも取り違え・欠落せず投入順で区別されて残る。"""
-        service, app_state, mock_stt, queue, hook = _make_service(post_processing=True)
+    async def test_later_sessions_finalize_while_first_still_processing(self) -> None:
+        """1件目が処理中の間に2件目・3件目まで開始/停止しても、2件目・3件目は
+        1件目を待たずに確定し、3セッションとも取り違え・欠落せず残る。"""
+        service, app_state, mock_stt, runner, hook = _make_service(post_processing=True)
 
         stt_stop_entered = asyncio.Event()
         stt_stop_proceed = asyncio.Event()
@@ -597,8 +633,8 @@ class TestConcurrentStartStop:
         await service.stop_session()
         await stt_stop_entered.wait()
 
-        # 1件目はまだTranscriptionQueueでstop()待ちのまま、2件目・3件目を
-        # 連続して開始/終了する (いずれも即座に返り、キューに積まれるだけ)。
+        # 1件目はまだランナーでstop()待ちのまま、2件目・3件目を
+        # 連続して開始/終了する (いずれも即座に返り、ランナーに渡るだけ)。
         mock_stt.stop = AsyncMock()
         await service.start_session()
         second_session_id = app_state.current_session.id  # type: ignore[union-attr]
@@ -608,15 +644,21 @@ class TestConcurrentStartStop:
         third_session_id = app_state.current_session.id  # type: ignore[union-attr]
         await service.stop_session()
 
+        await asyncio.sleep(0.05)
+        assert [session.id for session, _, _ in hook.calls] == [
+            second_session_id,
+            third_session_id,
+        ], "1件目の送信を待たずに後ろのセッションが確定する"
+
         stt_stop_proceed.set()
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)
 
         pending_ids = [session.id for session, _, _ in hook.calls]
-        assert pending_ids == [first_session_id, second_session_id, third_session_id]
+        assert pending_ids == [second_session_id, third_session_id, first_session_id]
 
     async def test_double_stop_second_call_is_noop(self) -> None:
         """録音していない状態でのstop_sessionは何もしない (冪等)。"""
-        service, _, mock_stt, queue, _hook = _make_service(post_processing=True)
+        service, _, mock_stt, runner, _hook = _make_service(post_processing=True)
         await service.start_session()
 
         mock_stt.stop = AsyncMock()
@@ -624,4 +666,4 @@ class TestConcurrentStartStop:
         await service.stop_session()
         await service.stop_session()
 
-        await queue.shutdown(timeout=1)
+        await runner.shutdown(timeout=1)

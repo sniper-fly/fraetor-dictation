@@ -5,7 +5,19 @@ import io
 import wave
 from unittest.mock import MagicMock, patch
 
-from dictation.domain.events import RecognizedEvent, SttEvent
+from azure.core.exceptions import (
+    ClientAuthenticationError,
+    HttpResponseError,
+    ServiceRequestError,
+    ServiceResponseError,
+)
+
+from dictation.domain.events import (
+    RecognizedEvent,
+    SttEvent,
+    TranscriptionStalledEvent,
+)
+from dictation.domain.stt_settings import SttRetryPolicy
 from dictation.infrastructure.stt.mai_transcribe_client import MaiTranscribeClient
 
 _SAMPLE_RATE = 16000
@@ -29,10 +41,18 @@ def _make_client(
             locale="ja",
             model_name="MAI-Transcribe-2",
             transcribe_style=transcribe_style,
-            timeout_sec=60,
+            timeout_sec_fn=lambda: 60,
+            # 失敗系のテストで再送の待ち時間を挟まないよう、再送しない
+            retry_policy_fn=lambda: SttRetryPolicy(max_retries=0),
             sample_rate=_SAMPLE_RATE,
         )
     return client, mock_client_cls.return_value
+
+
+async def _finish(client: MaiTranscribeClient) -> None:
+    """停止時の流れ (最後の区間を final=True で切り出し → stop) を再現する。"""
+    await client.flush(trim_before_sample=None, final=True)
+    await client.stop()
 
 
 class TestCapabilities:
@@ -69,7 +89,7 @@ class TestFeedAndBuild:
 
         client.feed_audio(b"\x01\x02\x03\x04")
         client.feed_audio(b"\x05\x06")
-        await client.stop()
+        await _finish(client)
 
         request = mock_sdk_client.transcribe.call_args.args[0]
         with wave.open(io.BytesIO(request.audio[1].getvalue()), "rb") as wf:
@@ -84,7 +104,7 @@ class TestFeedAndBuild:
         client.feed_audio(b"\xff\xff")
 
         await client.start()
-        await client.stop()
+        await _finish(client)
 
         mock_sdk_client.transcribe.assert_not_called()
 
@@ -99,10 +119,11 @@ class TestFeedAndBuild:
         await client.start()
         client.feed_audio(b"\x01\x02")
         await client.flush(trim_before_sample=None)
+        await client.stop()
 
         await client.start()
         client.feed_audio(b"\x03\x04")
-        await client.stop()
+        await _finish(client)
 
         assert _sent_frames(mock_sdk_client, 1) == b"\x03\x04"
 
@@ -127,7 +148,7 @@ class TestStop:
 
         await client.start()
         client.feed_audio(b"\x00" * 32)
-        await client.stop()
+        await _finish(client)
 
         mock_sdk_client.transcribe.assert_called_once()
         request = mock_sdk_client.transcribe.call_args.args[0]
@@ -140,7 +161,7 @@ class TestStop:
         }
 
         event = queue.get_nowait()
-        assert event == RecognizedEvent(text="認識結果テキスト")
+        assert event == RecognizedEvent(text="認識結果テキスト", chunk_index=0)
 
     async def test_invokes_transcribe_with_clean_style(self) -> None:
         """transcribe_style="clean" が modelOptions.transcribeStyle に反映される。"""
@@ -151,7 +172,7 @@ class TestStop:
 
         await client.start()
         client.feed_audio(b"\x00" * 32)
-        await client.stop()
+        await _finish(client)
 
         request = mock_sdk_client.transcribe.call_args.args[0]
         assert request.definition.enhanced_mode["modelOptions"] == {
@@ -167,7 +188,7 @@ class TestStop:
 
         await client.start()
         client.feed_audio(b"\x00" * 32)
-        await client.stop()
+        await _finish(client)
 
         assert queue.empty()
 
@@ -180,20 +201,24 @@ class TestStop:
 
         await client.start()
         client.feed_audio(b"\x00" * 32)
-        await client.stop()
+        await _finish(client)
 
         assert queue.empty()
 
-    async def test_transcribe_failure_does_not_raise(self) -> None:
+    async def test_transcribe_failure_does_not_raise_and_stalls(self) -> None:
         queue: asyncio.Queue[SttEvent] = asyncio.Queue()
         client, mock_sdk_client = _make_client(queue)
         mock_sdk_client.transcribe.side_effect = RuntimeError("API error")
 
         await client.start()
         client.feed_audio(b"\x00" * 32)
-        # 例外を呑んで処理を継続することを確認
-        await client.stop()
+        # 例外は伝播せず、止まって手動再試行を待つ
+        await _finish(client)
 
+        assert client.is_stalled
+        assert queue.get_nowait() == TranscriptionStalledEvent(
+            chunk_index=0, error_kind="other", status_code=None, message="API error"
+        )
         assert queue.empty()
 
     async def test_sends_only_unflushed_remainder(self) -> None:
@@ -205,45 +230,28 @@ class TestStop:
         await client.flush(trim_before_sample=None)
 
         client.feed_audio(b"\x03\x04")
-        await client.stop()
+        await _finish(client)
 
         assert _sent_frames(mock_sdk_client, 1) == b"\x03\x04"
 
     async def test_no_remainder_after_flush_skips_transcribe(self) -> None:
-        """flush 直後に新規音声がなければ stop() は送信しない。"""
+        """flush 直後に新規音声がなければ、最後の切り出しは何も送らない。"""
         client, mock_sdk_client = _make_client()
         _stub_transcribe(mock_sdk_client, "全部")
         await client.start()
         client.feed_audio(b"\x01\x02")
         await client.flush(trim_before_sample=None)
 
-        await client.stop()
+        await _finish(client)
 
         assert mock_sdk_client.transcribe.call_count == 1
 
-    async def test_stop_sends_trailing_silence_after_flush(self) -> None:
-        """flush 後に残った無音のみの音声も、stop() 単体では最終セグメントとして送る。
+    async def test_stop_does_not_send_uncut_audio(self) -> None:
+        """stop() は切り出していない音声を送らない。
 
-        stop() は VAD の情報を持たないため、未送信の PCM があれば無音のみでも送信する。
-        無音のみの区間を省く判断はコーディネーターが行い、`discard_pending_audio()`
-        で未送信分を破棄させてから stop() を呼ぶ (下記 TestDiscardPendingAudio)。
+        flush 後に残った無音のみの音声を送るかどうかはコーディネーターが VAD の
+        情報で判断し、送るなら stop() の前に final=True で切り出す。
         """
-        client, mock_sdk_client = _make_client()
-        _stub_transcribe(mock_sdk_client, "発話", "")
-        await client.start()
-        client.feed_audio(b"\x01\x02")
-        await client.flush(trim_before_sample=None)
-        client.feed_audio(b"\x00\x00" * 8)  # 発話後の無音
-
-        await client.stop()
-
-        assert mock_sdk_client.transcribe.call_count == 2
-        assert _sent_frames(mock_sdk_client, 1) == b"\x00\x00" * 8
-
-
-class TestDiscardPendingAudio:
-    async def test_stop_after_discard_sends_nothing(self) -> None:
-        """未送信分を破棄した後の stop() は、MAI へ何も送らない。"""
         client, mock_sdk_client = _make_client()
         _stub_transcribe(mock_sdk_client, "発話")
         await client.start()
@@ -251,32 +259,9 @@ class TestDiscardPendingAudio:
         await client.flush(trim_before_sample=None)
         client.feed_audio(b"\x00\x00" * 8)  # 発話後の無音
 
-        client.discard_pending_audio()
         await client.stop()
 
         assert mock_sdk_client.transcribe.call_count == 1
-
-    async def test_discard_only_drops_audio_fed_before_the_call(self) -> None:
-        """破棄は呼んだ時点までの未送信分だけで、その後に届いた音声は送る。"""
-        client, mock_sdk_client = _make_client()
-        _stub_transcribe(mock_sdk_client, "後半")
-        await client.start()
-        client.feed_audio(b"\x00\x00" * 8)
-        client.discard_pending_audio()
-        client.feed_audio(b"\x03\x04")
-
-        await client.stop()
-
-        assert _sent_frames(mock_sdk_client) == b"\x03\x04"
-
-    async def test_discard_with_nothing_pending_is_noop(self) -> None:
-        client, mock_sdk_client = _make_client()
-        await client.start()
-
-        client.discard_pending_audio()
-        await client.stop()
-
-        mock_sdk_client.transcribe.assert_not_called()
 
 
 class TestFlush:
@@ -287,11 +272,12 @@ class TestFlush:
         await client.start()
         client.feed_audio(b"\x01\x02\x03\x04")
 
-        text = await client.flush(trim_before_sample=None)
+        chunk_index = await client.flush(trim_before_sample=None)
+        await client.stop()
 
         assert _sent_frames(mock_sdk_client) == b"\x01\x02\x03\x04"
-        assert text == "セグメント1"
-        assert queue.get_nowait() == RecognizedEvent(text="セグメント1")
+        assert chunk_index == 0
+        assert queue.get_nowait() == RecognizedEvent(text="セグメント1", chunk_index=0)
 
     async def test_offset_advances_across_multiple_cycles(self) -> None:
         """feed → flush を繰り返すと、各回で新規追記分だけが送られる。"""
@@ -305,6 +291,7 @@ class TestFlush:
         await client.flush(trim_before_sample=None)
         client.feed_audio(b"\x05\x06")
         await client.flush(trim_before_sample=None)
+        await client.stop()
 
         assert [_sent_frames(mock_sdk_client, i) for i in range(3)] == [
             b"\x01\x02",
@@ -321,6 +308,7 @@ class TestFlush:
         client.feed_audio(b"\x00" * 8 + b"\x11\x11\x22\x22\x33\x33\x44\x44")
 
         await client.flush(trim_before_sample=4)
+        await client.stop()
 
         assert _sent_frames(mock_sdk_client) == b"\x11\x11\x22\x22\x33\x33\x44\x44"
 
@@ -338,6 +326,7 @@ class TestFlush:
 
         client.feed_audio(b"\x05\x06")
         await client.flush(trim_before_sample=0)
+        await client.stop()
 
         assert _sent_frames(mock_sdk_client, 1) == b"\x05\x06"
 
@@ -347,10 +336,11 @@ class TestFlush:
         client, mock_sdk_client = _make_client(queue)
         await client.start()
 
-        text = await client.flush(trim_before_sample=None)
+        chunk_index = await client.flush(trim_before_sample=None)
+        await client.stop()
 
         mock_sdk_client.transcribe.assert_not_called()
-        assert text == ""
+        assert chunk_index is None
         assert queue.empty()
 
     async def test_trim_beyond_buffer_skips_transcribe(self) -> None:
@@ -359,33 +349,42 @@ class TestFlush:
         await client.start()
         client.feed_audio(b"\x01\x02")
 
-        text = await client.flush(trim_before_sample=100)
+        chunk_index = await client.flush(trim_before_sample=100)
+        await client.stop()
 
         mock_sdk_client.transcribe.assert_not_called()
-        assert text == ""
+        assert chunk_index is None
 
-    async def test_failure_does_not_raise_and_advances_offset(self) -> None:
-        """送信失敗は伝播せず、その区間は諦める (次回に再送しない)。
+    async def test_failed_chunk_is_resent_on_resume_without_duplication(
+        self,
+    ) -> None:
+        """止まった区間は手放さずに再送し、後ろの区間には新しい音声だけが入る。
 
-        失敗分をオフセットに含めないと、以降の全 flush が失敗区間を先頭から
-        含み続け、認識済みテキストが重複して追記される。
+        切り出し済み位置を失敗分も含めて進めないと、後ろの区間が失敗区間を
+        先頭から含み、認識済みテキストが重複して追記される。
         """
         queue: asyncio.Queue[SttEvent] = asyncio.Queue()
         client, mock_sdk_client = _make_client(queue)
         mock_sdk_client.transcribe.side_effect = RuntimeError("API error")
         await client.start()
         client.feed_audio(b"\x01\x02")
-
-        text = await client.flush(trim_before_sample=None)
-
-        assert text == ""
-        assert queue.empty()
-
-        _stub_transcribe(mock_sdk_client, "2回目")
-        client.feed_audio(b"\x03\x04")
         await client.flush(trim_before_sample=None)
+        client.feed_audio(b"\x03\x04")
+        await _finish(client)
+        assert client.is_stalled
 
-        assert _sent_frames(mock_sdk_client, 1) == b"\x03\x04"
+        _stub_transcribe(mock_sdk_client, "1回目", "2回目")
+        await client.resume()
+
+        assert [_sent_frames(mock_sdk_client, i) for i in range(1, 3)] == [
+            b"\x01\x02",
+            b"\x03\x04",
+        ]
+        events = [queue.get_nowait() for _ in range(queue.qsize())]
+        assert events[1:] == [
+            RecognizedEvent(text="1回目", chunk_index=0),
+            RecognizedEvent(text="2回目", chunk_index=1),
+        ]
 
     async def test_empty_text_is_not_queued(self) -> None:
         queue: asyncio.Queue[SttEvent] = asyncio.Queue()
@@ -394,7 +393,43 @@ class TestFlush:
         await client.start()
         client.feed_audio(b"\x01\x02")
 
-        text = await client.flush(trim_before_sample=None)
+        chunk_index = await client.flush(trim_before_sample=None)
+        await client.stop()
 
-        assert text == ""
+        assert chunk_index == 0
         assert queue.empty()
+
+
+class TestClassifyError:
+    """azure-core の実際の例外クラスで分類を確かめる。"""
+
+    def test_http_response_error_is_http_with_status(self) -> None:
+        client, _ = _make_client()
+        response = MagicMock(status_code=503, reason="Service Unavailable")
+        exc = HttpResponseError(message="unavailable", response=response)
+
+        assert client._classify_error(exc) == ("http", 503)
+
+    def test_authentication_error_subclass_is_http(self) -> None:
+        client, _ = _make_client()
+        response = MagicMock(status_code=401, reason="Unauthorized")
+        exc = ClientAuthenticationError(message="unauthorized", response=response)
+
+        assert client._classify_error(exc) == ("http", 401)
+
+    def test_connection_errors_are_network(self) -> None:
+        client, _ = _make_client()
+
+        assert client._classify_error(
+            ServiceRequestError("SSL: UNEXPECTED_EOF_WHILE_READING")
+        ) == ("network", None)
+        assert client._classify_error(ServiceResponseError("reset")) == (
+            "network",
+            None,
+        )
+
+    def test_timeout_and_unknown(self) -> None:
+        client, _ = _make_client()
+
+        assert client._classify_error(TimeoutError()) == ("timeout", None)
+        assert client._classify_error(ValueError("x")) == ("other", None)

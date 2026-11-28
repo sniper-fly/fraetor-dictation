@@ -29,7 +29,7 @@ from dictation import (
     SegmentAccumulator,
     SSEBroadcaster,
     SttEventRelay,
-    TranscriptionQueue,
+    TranscriptionJobRunner,
     create_audio_capture,
     create_stt_engine,
     create_vad,
@@ -88,7 +88,7 @@ class Harness(NamedTuple):
     """組み立て済みのサービスと、イベントを受けるキュー。"""
 
     service: RecordingSessionService
-    transcription_queue: TranscriptionQueue
+    transcription_runner: TranscriptionJobRunner
     events_queue: asyncio.Queue[dict[str, str]]
     mai_timeout_sec: float
 
@@ -122,10 +122,12 @@ def build_harness(
         )
 
     accumulator = SegmentAccumulator(broadcaster)
-    transcription_queue = TranscriptionQueue(
-        app_state, accumulator, NoOpSessionFinalizationHook()
+    transcription_runner = TranscriptionJobRunner(
+        app_state,
+        accumulator,
+        NoOpSessionFinalizationHook(),
+        retained_sessions_fn=lambda: 1,
     )
-    transcription_queue.start()
     service = RecordingSessionService(
         app_state,
         AudioPipelineCoordinator(
@@ -135,12 +137,12 @@ def build_harness(
             segment_silence_sec_fn=lambda: cfg["segment_silence_sec"],
         ),
         SttEventRelay(app_state, accumulator),
-        transcription_queue,
+        transcription_runner,
         max_session_duration_sec_fn=lambda: cfg["max_session_duration_sec"],
         silence_timeout_sec_fn=lambda: cfg["silence_timeout_sec"],
     )
     return Harness(
-        service, transcription_queue, broadcaster.subscribe(), cfg["mai_timeout_sec"]
+        service, transcription_runner, broadcaster.subscribe(), cfg["mai_timeout_sec"]
     )
 
 
@@ -169,7 +171,7 @@ async def run_session(
         await asyncio.wait_for(collect(), timeout=session_end_wait_sec)
     finally:
         await harness.service.stop_session()
-        await harness.transcription_queue.shutdown(timeout=harness.mai_timeout_sec)
+        await harness.transcription_runner.shutdown(timeout=harness.mai_timeout_sec)
     return events
 
 

@@ -2,13 +2,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import threading
 import time
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
 from dictation.application.audio_pipeline_coordinator import (
     AudioPipelineCoordinator,
 )
 from dictation.domain.ports import SttCapabilities
+from dictation.domain.stt_settings import SttRetryPolicy
+from dictation.infrastructure.stt.batch_wav_engine import BatchWavSttEngine
+
+if TYPE_CHECKING:
+    from dictation.domain.events import SttEvent
 
 # 監視タスクがテスト中に勝手に発火しないよう、既定は十分長い閾値にする。
 _NEVER_FIRES_SEC = 3600.0
@@ -21,7 +28,7 @@ def _setup_mocks(
     mock_stt = MagicMock()
     mock_stt.start = AsyncMock()
     mock_stt.stop = AsyncMock()
-    mock_stt.flush = AsyncMock()
+    mock_stt.flush = AsyncMock(return_value=0)
     mock_stt.feed_audio = MagicMock()
     mock_stt.capabilities = SttCapabilities(
         streaming=not post_processing,
@@ -57,7 +64,7 @@ class TestStart:
         mock_stt, mock_vad, mock_audio = _setup_mocks()
         coordinator = _make_coordinator(mock_audio, mock_stt, mock_vad)
 
-        await coordinator.start()
+        await coordinator.start("s1")
 
         mock_stt.start.assert_called_once()
         mock_audio.start_recording.assert_awaited_once_with(coordinator._on_audio_chunk)
@@ -67,7 +74,7 @@ class TestStart:
         mock_stt, mock_vad, mock_audio = _setup_mocks()
         coordinator = _make_coordinator(mock_audio, mock_stt, mock_vad)
 
-        await coordinator.start()
+        await coordinator.start("s1")
 
         assert coordinator.event_queue is not None
 
@@ -75,7 +82,7 @@ class TestStart:
         """録音コールバックのPCMチャンクがSTTとVAD両方に転送される"""
         mock_stt, mock_vad, mock_audio = _setup_mocks()
         coordinator = _make_coordinator(mock_audio, mock_stt, mock_vad)
-        await coordinator.start()
+        await coordinator.start("s1")
 
         coordinator._on_audio_chunk(b"pcm-bytes")
 
@@ -89,7 +96,7 @@ class TestStart:
         coordinator = _make_coordinator(mock_audio, mock_stt, mock_vad)
 
         with contextlib.suppress(RuntimeError):
-            await coordinator.start()
+            await coordinator.start("s1")
 
         assert coordinator.stt_client is None
         assert coordinator.event_queue is None
@@ -103,7 +110,7 @@ class TestStart:
         coordinator = _make_coordinator(mock_audio, mock_stt, mock_vad)
 
         with contextlib.suppress(RuntimeError):
-            await coordinator.start()
+            await coordinator.start("s1")
 
         mock_stt.stop.assert_called_once()
         assert coordinator.stt_client is None
@@ -115,7 +122,7 @@ class TestStop:
         """録音停止のみ行い、STT自体は停止せず所有権を呼び出し元に返す"""
         mock_stt, mock_vad, mock_audio = _setup_mocks()
         coordinator = _make_coordinator(mock_audio, mock_stt, mock_vad)
-        await coordinator.start()
+        await coordinator.start("s1")
 
         result = await coordinator.stop()
 
@@ -135,36 +142,88 @@ class TestStop:
 
         assert result is None
 
-    async def test_discards_pending_audio_when_no_speech_since_last_send(
-        self,
-    ) -> None:
-        """未送信区間に新しい発話が無ければ、停止時に未送信の音声を捨てる。
+    async def test_no_final_cut_when_no_speech_since_last_cut(self) -> None:
+        """未送信区間に新しい発話が無ければ、停止時に最後の区間を切り出さない。
 
-        STT の stop() は未送信の PCM を最終セグメントとして送るため、無音のみ
-        でも送って応答時間 (0.3〜5.1秒) の分だけ session_end を遅らせる。
-        「新しい発話があったか」を知っているのはコーディネーターだけなので、
-        ここで判断して STT に破棄を指示する。
+        無音のみの区間を送っても認識結果は空で、応答時間 (0.3〜5.1秒) の分だけ
+        session_end を遅らせるだけ。「新しい発話があったか」を知っているのは
+        コーディネーターだけなので、ここで判断する。
         """
         mock_stt, mock_vad, mock_audio = _setup_mocks()
         coordinator = _make_coordinator(mock_audio, mock_stt, mock_vad)
-        await coordinator.start()
+        await coordinator.start("s1")
         coordinator._on_audio_chunk(b"silence-chunk")  # 発話なし(開始位置None)
 
         await coordinator.stop()
 
-        mock_stt.discard_pending_audio.assert_called_once()
+        mock_stt.flush.assert_not_awaited()
 
-    async def test_keeps_pending_audio_when_speech_not_yet_sent(self) -> None:
-        """未送信の発話があるまま停止したら、捨てずに最終セグメントとして送らせる。"""
+    async def test_cuts_final_segment_when_speech_not_yet_cut(self) -> None:
+        """未送信の発話があるまま停止したら、final=True で最後の区間を切り出す。"""
         mock_stt, mock_vad, mock_audio = _setup_mocks()
         mock_vad.last_speech_start_sample = 1000
         coordinator = _make_coordinator(mock_audio, mock_stt, mock_vad)
-        await coordinator.start()
-        coordinator._on_audio_chunk(b"speech-chunk")  # 未flushの発話あり
+        await coordinator.start("s1")
+        coordinator._on_audio_chunk(b"speech-chunk")  # 未切り出しの発話あり
 
         await coordinator.stop()
 
-        mock_stt.discard_pending_audio.assert_not_called()
+        mock_stt.flush.assert_awaited_once_with(trim_before_sample=1000, final=True)
+
+    async def test_stop_returns_immediately_while_sending_hangs(self) -> None:
+        """送信の HTTP が返らない状態でも、停止は送信を待たずに返る。"""
+        engine = _BlockingEngine()
+        mock_vad = MagicMock()
+        mock_vad.last_speech_time = time.monotonic()
+        mock_vad.last_speech_start_sample = None
+        _, _, mock_audio = _setup_mocks()
+        coordinator = AudioPipelineCoordinator(
+            mock_audio, lambda _q: engine, lambda: mock_vad, lambda: _NEVER_FIRES_SEC
+        )
+        await coordinator.start("s1")
+        mock_vad.last_speech_start_sample = 0
+        coordinator._on_audio_chunk(b"\x01\x00" * 160)
+        await coordinator._flush_segment()  # 区間0の送信が始まって返らない
+        await asyncio.sleep(0.05)
+        mock_vad.last_speech_start_sample = 160
+        coordinator._on_audio_chunk(b"\x02\x00" * 160)
+
+        try:
+            await asyncio.wait_for(coordinator.stop(), timeout=1)
+        finally:
+            engine.release.set()
+            await engine.stop()
+
+        assert engine.phases == ["flush", "stop"]
+
+
+class _BlockingEngine(BatchWavSttEngine):
+    """`release` がセットされるまで送信 (HTTP) が返らない偽エンジン。"""
+
+    def __init__(self) -> None:
+        self.queue: asyncio.Queue[SttEvent] = asyncio.Queue()
+        super().__init__(
+            self.queue,
+            timeout_sec_fn=lambda: 10,
+            retry_policy_fn=SttRetryPolicy,
+            sample_rate=16000,
+        )
+        self.release = threading.Event()
+        self.phases: list[str] = []
+
+    @property
+    def engine_name(self) -> str:
+        return "blocking"
+
+    async def flush(
+        self, *, trim_before_sample: int | None, final: bool = False
+    ) -> int | None:
+        self.phases.append("stop" if final else "flush")
+        return await super().flush(trim_before_sample=trim_before_sample, final=final)
+
+    def _transcribe_sync(self, wav_bytes: bytes) -> str:
+        self.release.wait(timeout=5)
+        return "x"
 
 
 class TestSegmentFlush:
@@ -176,12 +235,12 @@ class TestSegmentFlush:
             mock_audio, mock_stt, mock_vad, segment_silence_sec=0.05
         )
 
-        await coordinator.start()
+        await coordinator.start("s1")
         coordinator._on_audio_chunk(b"chunk")  # VADの発話開始検出を模す
         await asyncio.sleep(0.1)
         await coordinator.stop()
 
-        mock_stt.flush.assert_awaited_with(trim_before_sample=4096)
+        mock_stt.flush.assert_awaited_with(trim_before_sample=4096, final=False)
 
     async def test_monitor_does_not_start_before_start(self) -> None:
         """start() 前は監視を仕掛けない (録音していないのに flush しない)。"""
@@ -198,7 +257,7 @@ class TestSegmentFlush:
         coordinator = _make_coordinator(
             mock_audio, mock_stt, mock_vad, segment_silence_sec=0.05
         )
-        await coordinator.start()
+        await coordinator.start("s1")
         await coordinator.stop()
         mock_stt.flush.reset_mock()
 
@@ -214,14 +273,14 @@ class TestSegmentFlush:
         coordinator = AudioPipelineCoordinator(
             mock_audio, lambda _q: mock_stt, lambda: mock_vad, lambda: current
         )
-        await coordinator.start()
+        await coordinator.start("s1")
         coordinator._on_audio_chunk(b"chunk")  # 送るべき発話がある状態を作る
         await asyncio.sleep(0.1)
         assert mock_stt.flush.await_count == 0, "1回目は長い閾値なので発火しない"
         await coordinator.stop()
 
         current = 0.05
-        await coordinator.start()
+        await coordinator.start("s1")
         coordinator._on_audio_chunk(b"chunk")
         await asyncio.sleep(0.1)
         await coordinator.stop()
@@ -232,7 +291,7 @@ class TestSegmentFlush:
         """stop() 後に監視が残っていても、STTを解放済みなら flush しない。"""
         mock_stt, mock_vad, mock_audio = _setup_mocks()
         coordinator = _make_coordinator(mock_audio, mock_stt, mock_vad)
-        await coordinator.start()
+        await coordinator.start("s1")
         await coordinator.stop()
 
         await coordinator._flush_segment()
@@ -252,7 +311,7 @@ class TestSegmentFlush:
         """
         mock_stt, mock_vad, mock_audio = _setup_mocks()
         coordinator = _make_coordinator(mock_audio, mock_stt, mock_vad)
-        await coordinator.start()
+        await coordinator.start("s1")
 
         # 発話を検知しないまま音声チャンクだけが流れ続ける状態を模す。
         coordinator._on_audio_chunk(b"silence-chunk")
@@ -272,7 +331,7 @@ class TestSegmentFlush:
         """
         mock_stt, mock_vad, mock_audio = _setup_mocks()
         coordinator = _make_coordinator(mock_audio, mock_stt, mock_vad)
-        await coordinator.start()
+        await coordinator.start("s1")
 
         mock_vad.last_speech_start_sample = 1000  # 発話Aを検出
         coordinator._on_audio_chunk(b"speech-chunk")
@@ -297,14 +356,15 @@ class TestSegmentFlush:
         mock_stt, mock_vad, mock_audio = _setup_mocks()
         events: list[str] = []
 
-        async def slow_flush(*, trim_before_sample: int | None) -> None:
+        async def slow_flush(*, trim_before_sample: int | None, final: bool) -> int:
             events.append("enter")
             await asyncio.sleep(0.05)
             events.append("exit")
+            return 0
 
         mock_stt.flush = AsyncMock(side_effect=slow_flush)
         coordinator = _make_coordinator(mock_audio, mock_stt, mock_vad)
-        await coordinator.start()
+        await coordinator.start("s1")
 
         mock_vad.last_speech_start_sample = 1000
         coordinator._on_audio_chunk(b"chunk-a")
@@ -319,19 +379,20 @@ class TestSegmentFlush:
 
         assert events == ["enter", "exit", "enter", "exit"]
 
-    async def test_stop_waits_for_in_flight_flush(self) -> None:
-        """進行中の flush を中断せず待つ (途中で切るとその区間が失われる)。"""
+    async def test_stop_waits_for_in_flight_cut(self) -> None:
+        """進行中の切り出しを中断せず待つ (途中で切るとその区間が失われる)。"""
         mock_stt, mock_vad, mock_audio = _setup_mocks()
         completed = False
 
-        async def slow_flush(*, trim_before_sample: int | None) -> None:
+        async def slow_flush(*, trim_before_sample: int | None, final: bool) -> int:
             nonlocal completed
             await asyncio.sleep(0.05)
             completed = True
+            return 0
 
         mock_stt.flush = AsyncMock(side_effect=slow_flush)
         coordinator = _make_coordinator(mock_audio, mock_stt, mock_vad)
-        await coordinator.start()
+        await coordinator.start("s1")
         mock_vad.last_speech_start_sample = 1000
         coordinator._on_audio_chunk(b"chunk")
         flushing = asyncio.create_task(coordinator._flush_segment())
@@ -339,7 +400,7 @@ class TestSegmentFlush:
 
         await coordinator.stop()
 
-        assert completed, "flush の完了を待たずに stop() が返った"
+        assert completed, "切り出しの完了を待たずに stop() が返った"
         await flushing
 
     async def test_flush_uses_earliest_unsent_speech_start_not_latest(self) -> None:
@@ -355,7 +416,7 @@ class TestSegmentFlush:
         """
         mock_stt, mock_vad, mock_audio = _setup_mocks()
         coordinator = _make_coordinator(mock_audio, mock_stt, mock_vad)
-        await coordinator.start()
+        await coordinator.start("s1")
 
         # 発話A(位置1000)を音声コールバック経由で検出 → 続けて、まだ
         # flushされないうちに発話B(位置5000)を検出した状態を模す
@@ -367,12 +428,12 @@ class TestSegmentFlush:
 
         await coordinator._flush_segment()
 
-        mock_stt.flush.assert_awaited_once_with(trim_before_sample=1000)
+        mock_stt.flush.assert_awaited_once_with(trim_before_sample=1000, final=False)
 
     async def test_delayed_flush_does_not_pick_up_speech_started_during_lock_wait(
         self,
     ) -> None:
-        """flush が _flush_lock 待ち (直前のflushのHTTP応答待ちを想定) の間に
+        """flush が _flush_lock 待ち (直前の切り出しや停止中を想定) の間に
         次の発話が始まっても、待ち中に発話開始位置が上書きされない
         (修正前は上書きされてしまっていた)。
 
@@ -382,12 +443,12 @@ class TestSegmentFlush:
         """
         mock_stt, mock_vad, mock_audio = _setup_mocks()
         coordinator = _make_coordinator(mock_audio, mock_stt, mock_vad)
-        await coordinator.start()
+        await coordinator.start("s1")
 
         mock_vad.last_speech_start_sample = 1000  # 発話Aの開始位置
         coordinator._on_audio_chunk(b"chunk-a")
 
-        # 直前のflushがまだHTTP応答待ちでロックを保持している状況を模す。
+        # 直前の切り出しがまだロックを保持している状況を模す。
         await coordinator._flush_lock.acquire()
         flush_task = asyncio.create_task(coordinator._flush_segment())
         await asyncio.sleep(0)  # flush_task がロック待ちに入るまで進める
@@ -399,26 +460,10 @@ class TestSegmentFlush:
         coordinator._flush_lock.release()
         await flush_task
 
-        mock_stt.flush.assert_awaited_once_with(trim_before_sample=1000)
+        mock_stt.flush.assert_awaited_once_with(trim_before_sample=1000, final=False)
 
 
 class TestSegmentLifecycleHook:
-    async def test_start_calls_reset(self) -> None:
-        """start() は毎セッションでフックの reset() を呼ぶ。"""
-        mock_stt, mock_vad, mock_audio = _setup_mocks()
-        mock_hook = MagicMock()
-        coordinator = AudioPipelineCoordinator(
-            mock_audio,
-            lambda _q: mock_stt,
-            lambda: mock_vad,
-            lambda: _NEVER_FIRES_SEC,
-            segment_lifecycle_hook=mock_hook,
-        )
-
-        await coordinator.start()
-
-        mock_hook.reset.assert_called_once()
-
     async def test_speech_start_triggers_hook_only_once(self) -> None:
         """未flush区間で最初の発話検知のみ on_speech_start が呼ばれる。"""
         mock_stt, mock_vad, mock_audio = _setup_mocks()
@@ -431,12 +476,12 @@ class TestSegmentLifecycleHook:
             lambda: _NEVER_FIRES_SEC,
             segment_lifecycle_hook=mock_hook,
         )
-        await coordinator.start()
+        await coordinator.start("s1")
 
         coordinator._on_audio_chunk(b"chunk-a")
         coordinator._on_audio_chunk(b"chunk-a-again")
 
-        mock_hook.on_speech_start.assert_called_once()
+        mock_hook.on_speech_start.assert_called_once_with("s1")
 
     async def test_second_speech_in_same_unflushed_span_does_not_renotify(
         self,
@@ -451,7 +496,7 @@ class TestSegmentLifecycleHook:
             lambda: _NEVER_FIRES_SEC,
             segment_lifecycle_hook=mock_hook,
         )
-        await coordinator.start()
+        await coordinator.start("s1")
 
         mock_vad.last_speech_start_sample = 1000
         coordinator._on_audio_chunk(b"chunk-a")
@@ -463,7 +508,7 @@ class TestSegmentLifecycleHook:
     async def test_new_speech_after_flush_notifies_again(self) -> None:
         """flush後に新しい発話(別の開始位置)が来たら、新しい区間として再通知する。"""
         mock_stt, mock_vad, mock_audio = _setup_mocks()
-        mock_stt.flush = AsyncMock(return_value="認識結果")
+        mock_stt.flush = AsyncMock(side_effect=[0, 1])
         mock_hook = MagicMock()
         coordinator = AudioPipelineCoordinator(
             mock_audio,
@@ -472,7 +517,7 @@ class TestSegmentLifecycleHook:
             lambda: _NEVER_FIRES_SEC,
             segment_lifecycle_hook=mock_hook,
         )
-        await coordinator.start()
+        await coordinator.start("s1")
 
         mock_vad.last_speech_start_sample = 1000
         coordinator._on_audio_chunk(b"chunk-a")
@@ -483,11 +528,37 @@ class TestSegmentLifecycleHook:
 
         assert mock_hook.on_speech_start.call_count == 2
         assert mock_stt.flush.await_count == 2
-        mock_stt.flush.assert_awaited_with(trim_before_sample=9000)
+        mock_stt.flush.assert_awaited_with(trim_before_sample=9000, final=False)
 
-    async def test_flush_with_text_calls_on_flush_with_true(self) -> None:
+    async def test_segment_cut_passes_session_id_and_chunk_index(self) -> None:
         mock_stt, mock_vad, mock_audio = _setup_mocks()
-        mock_stt.flush = AsyncMock(return_value="認識結果")
+        mock_stt.flush = AsyncMock(side_effect=[0, 1])
+        mock_hook = MagicMock()
+        coordinator = AudioPipelineCoordinator(
+            mock_audio,
+            lambda _q: mock_stt,
+            lambda: mock_vad,
+            lambda: _NEVER_FIRES_SEC,
+            segment_lifecycle_hook=mock_hook,
+        )
+        await coordinator.start("s1")
+        mock_vad.last_speech_start_sample = 1000
+        coordinator._on_audio_chunk(b"chunk-a")
+        await coordinator._flush_segment()
+        mock_vad.last_speech_start_sample = 9000
+        coordinator._on_audio_chunk(b"chunk-b")
+
+        await coordinator.stop()  # 最後の区間は停止時に切り出す
+
+        assert mock_hook.on_segment_cut.call_args_list == [
+            (("s1", 0),),
+            (("s1", 1),),
+        ]
+
+    async def test_no_segment_cut_when_nothing_was_cut(self) -> None:
+        """エンジンが送る音声が無いと答えた (None) なら、フックを呼ばない。"""
+        mock_stt, mock_vad, mock_audio = _setup_mocks()
+        mock_stt.flush = AsyncMock(return_value=None)
         mock_vad.last_speech_start_sample = 1000
         mock_hook = MagicMock()
         coordinator = AudioPipelineCoordinator(
@@ -497,45 +568,24 @@ class TestSegmentLifecycleHook:
             lambda: _NEVER_FIRES_SEC,
             segment_lifecycle_hook=mock_hook,
         )
-        await coordinator.start()
+        await coordinator.start("s1")
         coordinator._on_audio_chunk(b"chunk")
 
         await coordinator._flush_segment()
 
-        mock_hook.on_flush.assert_called_once_with(produced_text=True)
-
-    async def test_flush_with_empty_text_calls_on_flush_with_false(self) -> None:
-        """認識結果が空 (recognizedイベント未発行) の場合は produced_text=False。"""
-        mock_stt, mock_vad, mock_audio = _setup_mocks()
-        mock_stt.flush = AsyncMock(return_value="")
-        mock_vad.last_speech_start_sample = 1000
-        mock_hook = MagicMock()
-        coordinator = AudioPipelineCoordinator(
-            mock_audio,
-            lambda _q: mock_stt,
-            lambda: mock_vad,
-            lambda: _NEVER_FIRES_SEC,
-            segment_lifecycle_hook=mock_hook,
-        )
-        await coordinator.start()
-        coordinator._on_audio_chunk(b"chunk")
-
-        await coordinator._flush_segment()
-
-        mock_hook.on_flush.assert_called_once_with(produced_text=False)
+        mock_hook.on_segment_cut.assert_not_called()
 
     async def test_none_hook_leaves_existing_flow_unaffected(self) -> None:
         """フック未注入 (None) でも既存の flush 挙動は変わらない。"""
         mock_stt, mock_vad, mock_audio = _setup_mocks()
-        mock_stt.flush = AsyncMock(return_value="認識結果")
         mock_vad.last_speech_start_sample = 1000
         coordinator = _make_coordinator(mock_audio, mock_stt, mock_vad)
-        await coordinator.start()
+        await coordinator.start("s1")
         coordinator._on_audio_chunk(b"chunk")
 
         await coordinator._flush_segment()
 
-        mock_stt.flush.assert_awaited_once_with(trim_before_sample=1000)
+        mock_stt.flush.assert_awaited_once_with(trim_before_sample=1000, final=False)
 
 
 class TestLastSpeechTime:
@@ -550,6 +600,6 @@ class TestLastSpeechTime:
         mock_stt, mock_vad, mock_audio = _setup_mocks()
         mock_vad.last_speech_time = 12345.0
         coordinator = _make_coordinator(mock_audio, mock_stt, mock_vad)
-        await coordinator.start()
+        await coordinator.start("s1")
 
         assert coordinator.last_speech_time() == 12345.0

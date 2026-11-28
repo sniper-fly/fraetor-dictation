@@ -11,14 +11,21 @@ from azure.ai.transcription.models import (
     TranscriptionOptions,
 )
 from azure.core.credentials import AzureKeyCredential
+from azure.core.exceptions import (
+    HttpResponseError,
+    ServiceRequestError,
+    ServiceResponseError,
+)
 
 from dictation.infrastructure.stt.batch_wav_engine import BatchWavSttEngine
 
 if TYPE_CHECKING:
     import asyncio
+    from collections.abc import Callable
 
-    from dictation.domain.events import SttEvent
+    from dictation.domain.events import SttErrorKind, SttEvent
     from dictation.domain.ports import SttLatencyHookPort
+    from dictation.domain.stt_settings import SttRetryPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -39,13 +46,15 @@ class MaiTranscribeClient(BatchWavSttEngine):
         locale: str,
         model_name: str,
         transcribe_style: str,
-        timeout_sec: float,
+        timeout_sec_fn: Callable[[], float],
+        retry_policy_fn: Callable[[], SttRetryPolicy],
         sample_rate: int,
         latency_hook: SttLatencyHookPort | None = None,
     ) -> None:
         super().__init__(
             stt_event_queue,
-            timeout_sec=timeout_sec,
+            timeout_sec_fn=timeout_sec_fn,
+            retry_policy_fn=retry_policy_fn,
             sample_rate=sample_rate,
             latency_hook=latency_hook,
         )
@@ -60,6 +69,14 @@ class MaiTranscribeClient(BatchWavSttEngine):
     @property
     def engine_name(self) -> str:
         return "mai"
+
+    def _classify_error(self, exc: BaseException) -> tuple[SttErrorKind, int | None]:
+        # ServiceResponseError は HttpResponseError の親ではない (別系統の AzureError)
+        if isinstance(exc, HttpResponseError):
+            return "http", exc.status_code
+        if isinstance(exc, ServiceRequestError | ServiceResponseError):
+            return "network", None
+        return super()._classify_error(exc)
 
     def _transcribe_sync(self, wav_bytes: bytes) -> str:
         # SDK b4 では EnhancedModeProperties に model/modelOptions フィールドが

@@ -50,7 +50,7 @@ class TestWatch:
         event_queue: asyncio.Queue[SttEvent] = asyncio.Queue()
         relay.start(event_queue)
 
-        event_queue.put_nowait(RecognizedEvent(text="認識結果"))
+        event_queue.put_nowait(RecognizedEvent(text="認識結果", chunk_index=0))
         await asyncio.sleep(0.05)
 
         session = app_state.current_session
@@ -76,8 +76,8 @@ class TestWatch:
         event_queue: asyncio.Queue[SttEvent] = asyncio.Queue()
         relay.start(event_queue)
 
-        event_queue.put_nowait(RecognizedEvent(text="1つ目"))
-        event_queue.put_nowait(RecognizedEvent(text="2つ目"))
+        event_queue.put_nowait(RecognizedEvent(text="1つ目", chunk_index=0))
+        event_queue.put_nowait(RecognizedEvent(text="2つ目", chunk_index=1))
         await asyncio.sleep(0.05)
 
         session = app_state.current_session
@@ -95,7 +95,7 @@ class TestWatch:
         relay = SttEventRelay(app_state, accumulator)
         event_queue: asyncio.Queue[SttEvent] = asyncio.Queue()
         relay.start(event_queue)
-        event_queue.put_nowait(RecognizedEvent(text="1つ目"))
+        event_queue.put_nowait(RecognizedEvent(text="1つ目", chunk_index=0))
         await asyncio.sleep(0.05)
         await relay.stop()
 
@@ -106,7 +106,7 @@ class TestWatch:
         )
         event_queue2: asyncio.Queue[SttEvent] = asyncio.Queue()
         relay.start(event_queue2)
-        event_queue2.put_nowait(RecognizedEvent(text="2セッション目"))
+        event_queue2.put_nowait(RecognizedEvent(text="2セッション目", chunk_index=0))
         await asyncio.sleep(0.05)
 
         session = app_state.current_session
@@ -124,7 +124,7 @@ class TestWatch:
         relay.start(event_queue)
 
         await relay.stop()
-        event_queue.put_nowait(RecognizedEvent(text="ドレインされない"))
+        event_queue.put_nowait(RecognizedEvent(text="ドレインされない", chunk_index=0))
         await asyncio.sleep(0.05)
 
         session = app_state.current_session

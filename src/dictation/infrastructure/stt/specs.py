@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from dictation.domain.events import SttEvent
     from dictation.domain.models import SttCredentials
     from dictation.domain.ports import SttEnginePort, SttLatencyHookPort
+    from dictation.domain.stt_settings import SttRetryPolicy
 
 
 class MaiEngineSpec(SttEngineSpecPort[MaiSettings]):
@@ -36,6 +37,7 @@ class MaiEngineSpec(SttEngineSpecPort[MaiSettings]):
         credentials: SttCredentials,
         sample_rate: int,
         settings_fn: Callable[[], MaiSettings],
+        retry_policy_fn: Callable[[], SttRetryPolicy],
         latency_hook: SttLatencyHookPort | None = None,
     ) -> SttEnginePort:
         if not credentials.mai_endpoint or not credentials.mai_api_key:
@@ -49,7 +51,8 @@ class MaiEngineSpec(SttEngineSpecPort[MaiSettings]):
             locale=settings.locale,
             model_name=settings.model_name,
             transcribe_style=settings.transcribe_style,
-            timeout_sec=settings.timeout_sec,
+            timeout_sec_fn=lambda: settings_fn().timeout_sec,
+            retry_policy_fn=retry_policy_fn,
             sample_rate=sample_rate,
             latency_hook=latency_hook,
         )
@@ -71,6 +74,7 @@ class GeminiEngineSpec(SttEngineSpecPort[GeminiSettings]):
         credentials: SttCredentials,
         sample_rate: int,
         settings_fn: Callable[[], GeminiSettings],
+        retry_policy_fn: Callable[[], SttRetryPolicy],
         latency_hook: SttLatencyHookPort | None = None,
     ) -> SttEnginePort:
         if not credentials.vertex_sa_info or not credentials.vertex_project:
@@ -83,7 +87,8 @@ class GeminiEngineSpec(SttEngineSpecPort[GeminiSettings]):
             project=credentials.vertex_project,
             location=settings.location,
             language_code=settings.language_code,
-            timeout_sec=settings.timeout_sec,
+            timeout_sec_fn=lambda: settings_fn().timeout_sec,
+            retry_policy_fn=retry_policy_fn,
             sample_rate=sample_rate,
             latency_hook=latency_hook,
         )

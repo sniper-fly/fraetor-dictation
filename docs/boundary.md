@@ -27,8 +27,8 @@
 
 | 種類 | 置き場所 | 具体例 |
 |---|---|---|
-| 録音セッションのライフサイクル、タイムアウト、キュー処理 | ライブラリ | `RecordingSessionService`, `TranscriptionQueue` |
-| 無音区切り・発話検出・STTへの送信制御 | ライブラリ | `AudioPipelineCoordinator`, `SegmentSilenceMonitor` |
+| 録音セッションのライフサイクル、タイムアウト、キュー処理 | ライブラリ | `RecordingSessionService`, `TranscriptionJobRunner` |
+| 無音区切り・発話検出・STTへの送信制御(区間の直列送信、自動リトライ、失敗区間の保持と再送) | ライブラリ | `AudioPipelineCoordinator`, `SegmentSilenceMonitor`, `BatchWavSttEngine`, `SttRetryPolicy` |
 | 音声入力デバイス、STTエンジン、VADの実装 | ライブラリ | `sounddevice`実装, `MaiTranscribeClient`, `SileroSpeechActivityDetector` |
 | STTイベント型、セグメント、セッションのモデル | ライブラリ | `InterimEvent`, `RecognizedEvent`, `RecordingSession` |
 | SSEによる逐次配信 | ライブラリ | `SSEBroadcaster` |
@@ -115,6 +115,8 @@
   → フロー4に該当(録音パイプライン自体)。`SttEnginePort` の実装としてライブラリに追加する。どのホストでも使える。
 - **認識結果を画面内容で翻訳したい(意図翻訳)**
   → フロー1に該当(Fraetorの機能)。ライブラリの `RecognizedTextTransformPort` の中身として Fraetor 側に書く。
+- **STT の送信が通信エラー等で失敗したとき、自動で再送し、ダメなら手動で再試行したい**
+  → 自動リトライ・失敗区間の音声の保持と再送・保持件数から外れたジョブの破棄は、どのホストでも同じ録音パイプラインの振る舞い(フロー4)なのでライブラリ(`BatchWavSttEngine`、`TranscriptionJobRunner.retry()`)。リトライ回数・上限時間・保持件数の値はホストの設定として `Callable` で渡す(`retry_policy_fn`、`retained_sessions_fn`)。再試行ボタン・失敗表示・エラートースト・手動再試行で成功した後の Herdr 送信の扱いは、ホストの UI・業務ルール(フロー1)なので Fraetor に置く。
 - **Tanakahnでも「録音の開始/終了をタイマーに連動させたい」**
   → 開始・終了の呼び出しはホストのユースケース。ライブラリは `RecordingSessionService.start_session()/stop_session()` を提供済みなので、タイマーとの連動はTanakahn側に書く。
 

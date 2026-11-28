@@ -31,7 +31,7 @@ class TranscriptionJob(BaseModel):
 
     `SttEnginePort` (ABCインスタンス) と `asyncio.Queue` をフィールドに
     持つため `arbitrary_types_allowed` が必要。ロジックは持たせず、
-    `TranscriptionQueue` に引き渡すデータの入れ物に徹する。
+    `TranscriptionJobRunner` に引き渡すデータの入れ物に徹する。
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)

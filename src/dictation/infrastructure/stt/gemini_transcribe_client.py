@@ -3,17 +3,20 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
+import httpx
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 from google.oauth2 import service_account
 
 from dictation.infrastructure.stt.batch_wav_engine import BatchWavSttEngine
 
 if TYPE_CHECKING:
     import asyncio
+    from collections.abc import Callable
 
-    from dictation.domain.events import SttEvent
+    from dictation.domain.events import SttErrorKind, SttEvent
     from dictation.domain.ports import SttLatencyHookPort
+    from dictation.domain.stt_settings import SttRetryPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -35,13 +38,15 @@ class GeminiTranscribeClient(BatchWavSttEngine):
         project: str,
         location: str,
         language_code: str,
-        timeout_sec: float,
+        timeout_sec_fn: Callable[[], float],
+        retry_policy_fn: Callable[[], SttRetryPolicy],
         sample_rate: int,
         latency_hook: SttLatencyHookPort | None = None,
     ) -> None:
         super().__init__(
             stt_event_queue,
-            timeout_sec=timeout_sec,
+            timeout_sec_fn=timeout_sec_fn,
+            retry_policy_fn=retry_policy_fn,
             sample_rate=sample_rate,
             latency_hook=latency_hook,
         )
@@ -59,6 +64,13 @@ class GeminiTranscribeClient(BatchWavSttEngine):
     @property
     def engine_name(self) -> str:
         return "gemini"
+
+    def _classify_error(self, exc: BaseException) -> tuple[SttErrorKind, int | None]:
+        if isinstance(exc, errors.APIError):
+            return "http", exc.code
+        if isinstance(exc, httpx.TransportError):
+            return "network", None
+        return super()._classify_error(exc)
 
     def _transcribe_sync(self, wav_bytes: bytes) -> str:
         response = self._client.models.generate_content(

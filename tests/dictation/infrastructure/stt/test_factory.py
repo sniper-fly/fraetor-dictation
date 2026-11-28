@@ -4,6 +4,7 @@ import asyncio
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
+from dictation.domain.stt_settings import SttRetryPolicy
 from dictation.infrastructure.stt.factory import create_stt_engine
 from dictation.infrastructure.stt.mai_transcribe_client import MaiTranscribeClient
 
@@ -50,7 +51,7 @@ class TestCreateSttEngine:
         assert engine._locale == "en"
         assert engine._model_name == "MAI-Transcribe-2"
         assert engine._transcribe_style == "clean"
-        assert engine._timeout_sec == 30
+        assert engine._timeout_sec_fn() == 30
 
     def test_reads_values_at_each_call(self) -> None:
         """MAI 設定は生成時に読むため、生成のたびに渡された callable の
@@ -63,6 +64,11 @@ class TestCreateSttEngine:
         engine2, _ = _create(locale=current_locale)
 
         assert (first_locale, engine2._locale) == ("ja", "en")
+
+    def test_uses_default_retry_policy(self) -> None:
+        engine, _ = _create()
+
+        assert engine._retry_policy_fn() == SttRetryPolicy()
 
     def test_passes_secrets_without_dynamic_settings(self) -> None:
         """エンドポイント/APIキーはシークレット由来で、動的設定を経由しない。"""

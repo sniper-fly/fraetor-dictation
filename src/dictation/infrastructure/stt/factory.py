@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from dictation.domain.stt_settings import SttRetryPolicy
 from dictation.infrastructure.stt.mai_transcribe_client import MaiTranscribeClient
 
 if TYPE_CHECKING:
@@ -30,9 +31,10 @@ def create_stt_engine(
     後方互換のため残している MAI Transcribe 専用のファクトリ。複数エンジンから
     選ぶ場合は `STT_ENGINE_SPECS` (name → `SttEngineSpecPort`) を使う。
 
-    ロケール・モデル名・タイムアウトは生成時 (= セッション開始時) に
-    各 `Callable` から読む。エンジンはセッションごとに作り直されるため、
-    設定画面からの変更は次のセッションで反映される。
+    ロケール・モデル名は生成時 (= セッション開始時) に各 `Callable` から読む。
+    エンジンはセッションごとに作り直されるため、設定画面からの変更は次の
+    セッションで反映される。タイムアウトは送信の試行ごとに読む。
+    自動リトライは既定の `SttRetryPolicy()` を使う。
     """
     return MaiTranscribeClient(
         stt_event_queue,
@@ -41,6 +43,7 @@ def create_stt_engine(
         locale=locale_fn(),
         model_name=model_name_fn(),
         transcribe_style=transcribe_style_fn(),
-        timeout_sec=timeout_sec_fn(),
+        timeout_sec_fn=timeout_sec_fn,
+        retry_policy_fn=SttRetryPolicy,
         sample_rate=sample_rate,
     )

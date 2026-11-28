@@ -43,6 +43,16 @@ uv add "fraetor-dictation @ git+https://github.com/sniper-fly/fraetor-dictation.
 
 `create_audio_capture`/`create_stt_engine`/`create_vad` は標準実装 (sounddevice / Azure MAI Transcribe / Silero VAD) を組み立てるファクトリ関数。複数のSTTから選ぶ場合は `STT_ENGINE_SPECS[name]` の `settings_model` (設定の型・範囲・既定値) と `create()` を使う。
 
+## STT 送信の失敗時の扱い
+
+バッチ型エンジンは区間をカード(セッション)内で厳密に直列に送り、一時的なエラー(タイムアウト・通信エラー・HTTP 408/429/5xx・分類不能な例外)を
+`SttRetryPolicy`(回数と1区間の上限時間)に従って自動で再送する。再送中は `segment_retrying`、打ち切ったときは `transcription_stalled` を SSE で配信する。
+
+止まったセッションは確定フックを呼ばず `session_end {stalled: true}` を配信し、`TranscriptionJobRunner` が失敗区間の音声ごと保持する。
+ホストは `TranscriptionJobRunner.retry(session_id)` で止まった区間から送り直せる(成功すると `session_end {stalled: false, retried_manually: true}`)。
+保持するのは直近 `retained_sessions_fn()` 件のセッションだけで、外れたものは捨てて `retry_expired` を配信する。
+カード同士は並列に処理するため、1枚が止まっていても後のカードは先に確定する。
+
 ## 最小利用例
 
 `examples/minimal_usage.py` を参照。

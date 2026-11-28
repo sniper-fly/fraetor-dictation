@@ -6,7 +6,13 @@ from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
 from dictation.application.segment_accumulator import SegmentAccumulator
-from dictation.domain.events import InterimEvent, RecognizedEvent, SttEvent
+from dictation.domain.events import (
+    InterimEvent,
+    RecognizedEvent,
+    SegmentRetryingEvent,
+    SttEvent,
+    TranscriptionStalledEvent,
+)
 from dictation.domain.models import RecordingSession
 from dictation.infrastructure.messaging.sse_broadcaster import SSEBroadcaster
 
@@ -39,7 +45,9 @@ class TestHandleEvent:
         accumulator = SegmentAccumulator(broadcaster)
         session = _make_session()
 
-        await accumulator.handle_event(session, RecognizedEvent(text="認識結果"))
+        await accumulator.handle_event(
+            session, RecognizedEvent(text="認識結果", chunk_index=0)
+        )
 
         assert len(session.segments) == 1
         assert session.segments[0].id == 0
@@ -57,8 +65,12 @@ class TestHandleEvent:
         accumulator = SegmentAccumulator(broadcaster)
         session = _make_session()
 
-        await accumulator.handle_event(session, RecognizedEvent(text="1つ目"))
-        await accumulator.handle_event(session, RecognizedEvent(text="2つ目"))
+        await accumulator.handle_event(
+            session, RecognizedEvent(text="1つ目", chunk_index=0)
+        )
+        await accumulator.handle_event(
+            session, RecognizedEvent(text="2つ目", chunk_index=1)
+        )
 
         assert session.segments[0].id == 0
         assert session.segments[1].id == 1
@@ -67,7 +79,9 @@ class TestHandleEvent:
         broadcaster = SSEBroadcaster()
         accumulator = SegmentAccumulator(broadcaster)
 
-        await accumulator.handle_event(None, RecognizedEvent(text="無視される"))
+        await accumulator.handle_event(
+            None, RecognizedEvent(text="無視される", chunk_index=0)
+        )
 
     async def test_recognized_passes_through_text_transform(self) -> None:
         """recognizedイベントのテキストはSegment生成前にtransformされる。"""
@@ -78,9 +92,11 @@ class TestHandleEvent:
         accumulator = SegmentAccumulator(broadcaster, text_transform=text_transform)
         session = _make_session()
 
-        await accumulator.handle_event(session, RecognizedEvent(text="変換前"))
+        await accumulator.handle_event(
+            session, RecognizedEvent(text="変換前", chunk_index=3)
+        )
 
-        text_transform.transform.assert_awaited_once_with("session-1", "変換前")
+        text_transform.transform.assert_awaited_once_with("session-1", "変換前", 3)
         assert session.segments[0].text == "変換後"
         msg = sub.get_nowait()
         data = json.loads(msg["data"])
@@ -104,9 +120,67 @@ class TestHandleEvent:
         accumulator = SegmentAccumulator(broadcaster)
         session = _make_session()
 
-        await accumulator.handle_event(session, RecognizedEvent(text="そのまま"))
+        await accumulator.handle_event(
+            session, RecognizedEvent(text="そのまま", chunk_index=0)
+        )
 
         assert session.segments[0].text == "そのまま"
+
+    async def test_retrying_is_broadcast_without_touching_session(self) -> None:
+        broadcaster = SSEBroadcaster()
+        sub = broadcaster.subscribe()
+        accumulator = SegmentAccumulator(broadcaster)
+        session = _make_session()
+
+        await accumulator.handle_event(
+            session,
+            SegmentRetryingEvent(
+                chunk_index=1,
+                attempt=2,
+                max_retries=3,
+                wait_sec=4.0,
+                error_kind="http",
+                status_code=503,
+            ),
+        )
+
+        assert session.segments == []
+        msg = sub.get_nowait()
+        assert msg["event"] == "segment_retrying"
+        assert json.loads(msg["data"]) == {
+            "session_id": "session-1",
+            "attempt": 2,
+            "max_retries": 3,
+            "wait_sec": 4.0,
+            "error_kind": "http",
+            "status_code": 503,
+        }
+
+    async def test_stalled_is_broadcast_without_touching_session(self) -> None:
+        broadcaster = SSEBroadcaster()
+        sub = broadcaster.subscribe()
+        accumulator = SegmentAccumulator(broadcaster)
+        session = _make_session()
+
+        await accumulator.handle_event(
+            session,
+            TranscriptionStalledEvent(
+                chunk_index=0,
+                error_kind="network",
+                status_code=None,
+                message="SSL: UNEXPECTED_EOF_WHILE_READING",
+            ),
+        )
+
+        assert session.segments == []
+        msg = sub.get_nowait()
+        assert msg["event"] == "transcription_stalled"
+        assert json.loads(msg["data"]) == {
+            "session_id": "session-1",
+            "error_kind": "network",
+            "status_code": None,
+            "message": "SSL: UNEXPECTED_EOF_WHILE_READING",
+        }
 
 
 class TestDrain:
@@ -115,7 +189,7 @@ class TestDrain:
         accumulator = SegmentAccumulator(broadcaster)
         session = _make_session()
         queue: asyncio.Queue[SttEvent] = asyncio.Queue()
-        queue.put_nowait(RecognizedEvent(text="ドレイン"))
+        queue.put_nowait(RecognizedEvent(text="ドレイン", chunk_index=0))
         queue.put_nowait(InterimEvent(text="中間は無視"))
 
         await accumulator.drain(session, queue)

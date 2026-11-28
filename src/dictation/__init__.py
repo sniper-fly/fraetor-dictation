@@ -11,8 +11,14 @@ from dictation.application.recording_session_service import (
 )
 from dictation.application.segment_accumulator import SegmentAccumulator
 from dictation.application.stt_event_relay import SttEventRelay
-from dictation.application.transcription_queue import TranscriptionQueue
-from dictation.domain.events import InterimEvent, RecognizedEvent, SttEvent
+from dictation.application.transcription_job_runner import TranscriptionJobRunner
+from dictation.domain.events import (
+    InterimEvent,
+    RecognizedEvent,
+    SegmentRetryingEvent,
+    SttEvent,
+    TranscriptionStalledEvent,
+)
 from dictation.domain.models import (
     RecordingSession,
     Segment,
@@ -31,7 +37,7 @@ from dictation.domain.ports import (
     SttEngineSpecPort,
     SttLatencyHookPort,
 )
-from dictation.domain.stt_settings import GeminiSettings, MaiSettings
+from dictation.domain.stt_settings import GeminiSettings, MaiSettings, SttRetryPolicy
 from dictation.infrastructure.audio.factory import create_audio_capture
 from dictation.infrastructure.audio.file_capture import FileAudioCapture
 from dictation.infrastructure.messaging.sse_broadcaster import SSEBroadcaster
@@ -57,6 +63,7 @@ __all__ = [
     "Segment",
     "SegmentAccumulator",
     "SegmentLifecycleHookPort",
+    "SegmentRetryingEvent",
     "SessionFinalizationHookPort",
     "SpeechActivityDetectorPort",
     "SttCapabilities",
@@ -66,8 +73,10 @@ __all__ = [
     "SttEvent",
     "SttEventRelay",
     "SttLatencyHookPort",
+    "SttRetryPolicy",
     "TranscriptionJob",
-    "TranscriptionQueue",
+    "TranscriptionJobRunner",
+    "TranscriptionStalledEvent",
     "create_audio_capture",
     "create_stt_engine",
     "create_vad",

@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 
     from dictation.domain.events import SttEvent
     from dictation.domain.models import RecordingSession, SttCredentials
+    from dictation.domain.stt_settings import SttRetryPolicy
 
 
 class AudioCapturePort(ABC):
@@ -44,8 +45,14 @@ class SttEnginePort(ABC):
     """音声認識エンジンの抽象ポート。
 
     feed_audio で 16kHz/16bit/mono の PCM バイトを受け取り、
-    認識結果は stt_event_queue に `SttEvent` (`InterimEvent`/`RecognizedEvent`)
-    を投入する。
+    認識結果や送信の状況は stt_event_queue に `SttEvent` (`InterimEvent` /
+    `RecognizedEvent` / `SegmentRetryingEvent` / `TranscriptionStalledEvent`)
+    として投入する。
+
+    バッチ型エンジンでは、無音区切りごとに切り出した区間を送信待ちリストに
+    積み、区間番号の順に1つずつ送る。送信に失敗した区間は自動で再送し、
+    再送を打ち切ったら止まって (`is_stalled`) 区間を持ち続け、`resume()` で
+    その区間から送り直せる。録音・停止は送信を待たない。
     """
 
     def __init__(self, stt_event_queue: asyncio.Queue[SttEvent]) -> None:
@@ -64,38 +71,42 @@ class SttEnginePort(ABC):
         """PCM音声データを送る (16kHz/16bit/mono)。"""
 
     @abstractmethod
-    async def flush(self, *, trim_before_sample: int | None) -> str:
-        """未送信の音声のうち trim_before_sample 以降を1セグメントとして認識する。
+    async def flush(
+        self, *, trim_before_sample: int | None, final: bool = False
+    ) -> int | None:
+        """未送信の音声のうち trim_before_sample 以降を1区間として切り出す。
 
-        結果は stop() と同じく recognized イベントとして queue に投入する。
+        切り出した区間は送信待ちリストに積み、HTTP の応答を待たずに返る。
+        認識結果は送信が成功した時点で recognized イベントとして queue に
+        投入する (テキストが空なら投入しない)。
         `trim_before_sample` (セッション開始からの累積サンプル数) より前は
         送信対象から除外する。`None` の場合は未送信分をそのまま送る。
+        `final=True` は停止時の最後の区間であることを示す (応答時間の
+        `phase="stop"` に使う)。
 
-        送るべき新規音声がなければ何もしない。失敗しても例外は伝播させず、
-        そのセグメントのテキストを失うだけに留める (録音は継続する)。
-
-        戻り値は認識結果テキスト (空文字列可)。空文字列の場合は recognized
-        イベントは発行されていない。
+        戻り値は区間番号 (セッション内で0始まりの連番)。送るべき音声が
+        無ければ何も積まずに `None` を返す。
         """
 
     @abstractmethod
     async def stop(self) -> None:
-        """認識を停止する。
+        """これ以上区間は来ないことを伝え、送信の決着を待つ。
 
-        バッチ型エンジンの場合はここで処理を実行し、結果を queue に投入する。
-        flush() 済みの区間を除いた残りが最終セグメントとして送られる。
+        送信待ちリストが空になるか、止まる (`is_stalled`) まで待つ。
+        flush() で切り出していない音声は送らない。
         """
 
-    def discard_pending_audio(self) -> None:  # noqa: B027
-        """未送信の音声を破棄し、以後の stop()/flush() の送信対象から外す。
+    @abstractmethod
+    async def resume(self) -> None:
+        """止まった区間から送信を再開し、空になるか再び止まるまで待つ。
 
-        録音を止める際、未送信区間に新しい発話が無い (無音のみ) と呼び出し側が
-        判断した場合に呼ぶ。stop() は未送信分を最終セグメントとして送るため、
-        無音のみでも送って応答時間の分だけ完了が遅れる。それを避けるための口。
-
-        バッファを持たないエンジン向けに、既定では何もしない (追加のみで既存の
-        実装を壊さない)。呼んだ後に届いた音声は破棄の対象外。
+        止まった区間の再送回数と上限時間はリセットされる。
         """
+
+    @property
+    @abstractmethod
+    def is_stalled(self) -> bool:
+        """自動リトライを打ち切って止まり、手動再試行 (`resume()`) 待ちか。"""
 
 
 class SpeechActivityDetectorPort(ABC):
@@ -121,28 +132,37 @@ class SpeechActivityDetectorPort(ABC):
 
 
 class SegmentLifecycleHookPort(ABC):
-    """発話区切りの生成タイミングに対する外部フック(意図翻訳レイヤー用の拡張点)。"""
+    """音声側で区間に関して何がいつ起きたかを知らせる外部フック。
+
+    発話区切りのタイミングに合わせて外部の材料を取得する、といった拡張の
+    ための口。区間の送信は停止後や次の録音中にずれ込むため、通知は
+    セッションIDと区間番号で recognized イベントと対応付ける。
+    """
 
     @abstractmethod
-    def on_speech_start(self) -> None:
-        """発話開始検知の瞬間(未flush区間で最初の1回のみ)に呼ばれる。"""
+    def on_speech_start(self, session_id: str) -> None:
+        """未送信区間で最初の発話開始を検出した直後に呼ばれる。"""
 
     @abstractmethod
-    def on_flush(self, *, produced_text: bool) -> None:
-        """flush完了直後に呼ばれる。produced_textはrecognizedイベントが
-        発行される見込みか(認識結果が空でなかったか)を示す。"""
+    def on_segment_cut(self, session_id: str, chunk_index: int) -> None:
+        """区間を切り出した直後に呼ばれる。
 
-    @abstractmethod
-    def reset(self) -> None:
-        """セッション開始時に呼ばれる。前セッションの状態を残さない。"""
+        `chunk_index` は、その区間の認識結果 (`RecognizedEvent.chunk_index`)
+        と同じ番号。
+        """
 
 
 class RecognizedTextTransformPort(ABC):
     """recognizedイベントのテキストに対する変換フック。"""
 
     @abstractmethod
-    async def transform(self, session_id: str, text: str) -> str:
-        """テキストを必要に応じて変換して返す。変換不要/失敗時は元のテキストを返す。"""
+    async def transform(self, session_id: str, text: str, chunk_index: int) -> str:
+        """テキストを必要に応じて変換して返す。変換不要/失敗時は元のテキストを返す。
+
+        `chunk_index` は区間番号 (`SegmentLifecycleHookPort.on_segment_cut` と
+        同じ番号)。区間の送信は停止後や次の録音中にずれ込むため、切り出し時の
+        情報との対応付けにはこれを使う。
+        """
 
 
 class SessionFinalizationHookPort(ABC):
@@ -158,7 +178,10 @@ class SessionFinalizationHookPort(ABC):
     ) -> None:
         """文字起こし完了直後(SSE `session_end` 配信の前)に呼ばれる。
 
-        呼び出し中の例外は`TranscriptionQueue`が握り潰し、ログに記録して
+        送信が止まったセッションでは呼ばれず、手動再試行で全区間が
+        成功したときに初めて呼ばれる。`ended_at` は初回の停止時刻。
+
+        呼び出し中の例外は`TranscriptionJobRunner`が握り潰し、ログに記録して
         処理を継続する(1セッションの確定失敗が他セッションの処理を
         止めないため)。
         """
@@ -228,10 +251,13 @@ class SttEngineSpecPort[SettingsT: BaseModel](ABC):
         credentials: SttCredentials,
         sample_rate: int,
         settings_fn: Callable[[], SettingsT],
+        retry_policy_fn: Callable[[], SttRetryPolicy],
         latency_hook: SttLatencyHookPort | None = None,
     ) -> SttEnginePort:
         """エンジンを生成する。
 
-        設定は生成時 (= セッション開始時) に `settings_fn` から読む。
+        設定は生成時 (= セッション開始時) に `settings_fn` から読む。ただし
+        送信のタイムアウトは送信の試行ごとに読む (設定を直してから手動再試行
+        すれば新しい値が効く)。`retry_policy_fn` は区間の初回送信の直前に読む。
         必要な資格情報が `credentials` に無ければ `ValueError` を投げる。
         """

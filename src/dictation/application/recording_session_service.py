@@ -17,7 +17,9 @@ if TYPE_CHECKING:
         AudioPipelineCoordinator,
     )
     from dictation.application.stt_event_relay import SttEventRelay
-    from dictation.application.transcription_queue import TranscriptionQueue
+    from dictation.application.transcription_job_runner import (
+        TranscriptionJobRunner,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +30,7 @@ class RecordingSessionService:
     `AudioPipelineCoordinator` (STT/VAD制御) と `SttEventRelay` (リアルタイム
     イベント処理) を組み立て、`SessionTimeoutMonitor` によるタイムアウト自動
     停止を仕込む。文字起こし本体 (STT の stop() 呼び出し) は `stop_session()`
-    内では実行せず、`TranscriptionQueue` にジョブとして委譲して即座に返る。
+    内では実行せず、`TranscriptionJobRunner` にジョブとして委譲して即座に返る。
     これにより文字起こし処理中でも次の `start_session()` をすぐに開始できる。
     """
 
@@ -37,7 +39,7 @@ class RecordingSessionService:
         app_state: AppState,
         audio_pipeline: AudioPipelineCoordinator,
         event_relay: SttEventRelay,
-        transcription_queue: TranscriptionQueue,
+        transcription_runner: TranscriptionJobRunner,
         *,
         max_session_duration_sec_fn: Callable[[], float],
         silence_timeout_sec_fn: Callable[[], float],
@@ -45,7 +47,7 @@ class RecordingSessionService:
         self._app_state = app_state
         self._audio_pipeline = audio_pipeline
         self._event_relay = event_relay
-        self._transcription_queue = transcription_queue
+        self._transcription_runner = transcription_runner
         self._max_session_duration_sec_fn = max_session_duration_sec_fn
         self._silence_timeout_sec_fn = silence_timeout_sec_fn
         self._lock = asyncio.Lock()
@@ -73,7 +75,7 @@ class RecordingSessionService:
             self._app_state.recording = True
 
             try:
-                await self._audio_pipeline.start()
+                await self._audio_pipeline.start(session.id)
             except Exception:
                 logger.exception("Session start failed")
                 await self._abort_session_start()
@@ -118,10 +120,10 @@ class RecordingSessionService:
     async def stop_session(
         self, *, timed_out: bool = False, herdr_send_confirmed: bool = False
     ) -> None:
-        """録音を停止し、文字起こしジョブをキューに投入する。
+        """録音を停止し、文字起こしジョブをランナーに投入する。
 
         文字起こし完了 (STTの `stop()`) を待たずに即座に返る。処理完了後の
-        `session_end` 配信や `pending_session` 更新は `TranscriptionQueue`
+        `session_end` 配信や確定フックの呼び出しは `TranscriptionJobRunner`
         が担う。
         """
         async with self._lock:
@@ -143,7 +145,7 @@ class RecordingSessionService:
 
             if stopped is not None and recording_session is not None:
                 stt_client, event_queue = stopped
-                await self._transcription_queue.enqueue(
+                await self._transcription_runner.submit(
                     TranscriptionJob(
                         session=recording_session,
                         stt_client=stt_client,

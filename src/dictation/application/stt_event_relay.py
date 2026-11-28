@@ -13,8 +13,8 @@ if TYPE_CHECKING:
 class SttEventRelay:
     """録音中のSTTイベントキューを監視し、リアルタイムにSSE配信する。
 
-    停止後の残イベント処理 (drain) は `TranscriptionQueue` が
-    `SegmentAccumulator.drain` を直接呼んで行う。セッションごとに独立した
+    停止後のイベント処理 (送信の決着までの逐次配信と残りの drain) は
+    `TranscriptionJobRunner` が行う。セッションごとに独立した
     `event_queue` を `start()` の引数として都度受け取る。
     """
 

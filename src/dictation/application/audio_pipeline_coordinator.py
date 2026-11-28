@@ -26,10 +26,11 @@ class AudioPipelineCoordinator:
     セッションごとにキューを分離することで、キュー化された文字起こし
     ジョブの結果が別セッションの処理に混線することを防ぐ。
 
-    無音区切りごとの逐次送信 (flush) もここで制御する。監視は
-    `SegmentSilenceMonitor` に委ね、このクラスは「前回 flush 以降で
-    まだ送信していない最初の発話開始位置を追跡する」ことと「flush を
-    直列化する」ことを担う。
+    無音区切りごとの区間の切り出し (flush) もここで制御する。監視は
+    `SegmentSilenceMonitor` に委ね、このクラスは「前回の切り出し以降で
+    まだ切り出していない最初の発話開始位置を追跡する」ことと「切り出しを
+    直列化する」ことを担う。切り出した区間の送信は STT エンジンが裏で
+    区間順に行うため、ここでは HTTP の応答を待たない。
 
     VAD の `last_speech_start_sample` は「直近に検出した発話の開始位置」を
     常に上書きする値であり、「まだ送信していない発話区間の先頭」ではない。
@@ -69,11 +70,10 @@ class AudioPipelineCoordinator:
         # 判定する。比較しないと flush 後の無音チャンクで古い値を拾い直し、無音のみの
         # 音声を STT へ繰り返し送ってしまう。
         self._last_seen_speech_start_sample: int | None = None
-        # flush の HTTP 送信が並走すると、レスポンス順の揺れで
-        # SegmentAccumulator が到着順に振るセグメント ID の順序が崩れる。
-        # TranscriptionQueue がセッション間の順序を単一ワーカーで守るのと
-        # 同じ考え方を、セッション内のセグメントに適用する。
+        # 無音区切りの切り出しと停止時の最後の切り出しを直列化する。
+        # HTTP の応答は待たない (送信はエンジンが区間順に行う)。
         self._flush_lock = asyncio.Lock()
+        self._session_id = ""
 
     @property
     def stt_client(self) -> SttEnginePort | None:
@@ -87,13 +87,15 @@ class AudioPipelineCoordinator:
         """最後に発話を検知した時刻。VAD未起動時はセッション開始時刻を返す。"""
         return self._vad.last_speech_time if self._vad else self._session_start_time
 
-    async def start(self) -> None:
-        """STT接続 → マイクキャプチャ開始。失敗時は例外を伝播する。"""
+    async def start(self, session_id: str) -> None:
+        """STT接続 → マイクキャプチャ開始。失敗時は例外を伝播する。
+
+        `session_id` はセグメントのフック呼び出しに使う。
+        """
+        self._session_id = session_id
         self._session_start_time = time.monotonic()
         self._pending_speech_start_sample = None
         self._last_seen_speech_start_sample = None
-        if self._segment_lifecycle_hook:
-            self._segment_lifecycle_hook.reset()
         self._event_queue = asyncio.Queue()
         self._stt_client = self._stt_engine_factory(self._event_queue)
         try:
@@ -123,26 +125,23 @@ class AudioPipelineCoordinator:
     async def stop(self) -> tuple[SttEnginePort, asyncio.Queue[SttEvent]] | None:
         """録音を停止し、STTクライアントと専用イベントキューの所有権を返す。
 
-        STT の stop() (文字起こし本体、重い処理) はここでは呼ばない。
-        呼び出し元が `TranscriptionQueue` にジョブとして委譲する。残っている
-        未送信区間は、その stop() が最終セグメントとして送信する。ただし未送信
-        区間に新しい発話が無い (無音のみ) ときは、送っても認識結果が空で応答時間の
-        分だけ完了が遅れるだけなので、STT に未送信分の破棄を指示してから返す。
+        未送信区間に新しい発話があれば、最後の区間として `final=True` で
+        切り出してから返す。新しい発話が無い (無音のみ) ときは切り出さない
+        (送っても認識結果が空で、応答時間の分だけ完了が遅れるだけのため)。
+        切り出した区間の送信は待たない。STT の stop() (送信の決着待ち) は
+        ここでは呼ばず、呼び出し元がジョブとして委譲する。
         """
         await self._audio_capture.stop_recording()
-        # 進行中の flush の完了を待ってから監視を止める。送信の途中で
-        # キャンセルすると、STT の送信済みオフセットだけが進んでその区間の
-        # テキストが失われる。待ち時間は flush 自身の `mai_timeout_sec` で
-        # 上限が付く。
+        # 進行中の切り出しの完了を待ってから監視を止める。切り出しは HTTP を
+        # 待たないので、ここで待たされるのは一瞬で済む。
         async with self._flush_lock:
             if self._segment_monitor:
                 await self._segment_monitor.stop()
                 self._segment_monitor = None
-            # 判断は _pending_speech_start_sample をリセットする前に行う。flush の
-            # 完了を待った後 (ロック内) で見るのは、待っている間に flush が未送信の
-            # 発話を消化した結果を反映するため。
-            if self._stt_client and self._pending_speech_start_sample is None:
-                self._stt_client.discard_pending_audio()
+            # 判断はロック内で行う。待っている間に無音区切りの切り出しが
+            # 未送信の発話を消化した結果を反映するため。
+            if self._stt_client is not None:
+                await self._cut_segment(self._stt_client, final=True)
 
         stt_client = self._stt_client
         event_queue = self._event_queue
@@ -157,10 +156,10 @@ class AudioPipelineCoordinator:
         return stt_client, event_queue
 
     async def _flush_segment(self) -> None:
-        """無音区切り時に、まだ送信していない最初の発話開始位置から送信する。
+        """無音区切り時に、まだ切り出していない最初の発話開始位置から切り出す。
 
-        `_pending_speech_start_sample` が `None` (前回 flush 以降、新しい
-        発話が一度も検出されていない) なら送信せずに return する。
+        `_pending_speech_start_sample` が `None` (前回の切り出し以降、新しい
+        発話が一度も検出されていない) なら切り出さずに return する。
         `_on_audio_chunk` は VAD の検知結果に関わらずあらゆる音声チャンクを
         `feed_audio` に流すため、無音が続く間も STT クライアント側のバッファは
         (無音の) PCM で増え続ける。STT クライアント自身の no-op ガードは
@@ -168,21 +167,31 @@ class AudioPipelineCoordinator:
         新しいバイトは常に存在し、`if not pending` には引っかからない。
         「新しい発話があったか」を知っているのはこのコーディネーターだけ
         なので、ここで判定する必要がある。
-
-        `trim_before_sample` の評価と `_pending_speech_start_sample` の
-        リセットは HTTP 送信 (`await`) より前に行う。送信中に次の発話が
-        始まっても、それは次回の flush 対象として正しく追跡されるように
-        するため (送信中に読むと、その間に上書きされた値を拾ってしまう)。
         """
         stt_client = self._stt_client
         if stt_client is None or self._pending_speech_start_sample is None:
             return
         async with self._flush_lock:
-            trim_before_sample = self._pending_speech_start_sample
-            self._pending_speech_start_sample = None
-            text = await stt_client.flush(trim_before_sample=trim_before_sample)
-            if self._segment_lifecycle_hook:
-                self._segment_lifecycle_hook.on_flush(produced_text=bool(text))
+            await self._cut_segment(stt_client, final=False)
+
+    async def _cut_segment(self, stt_client: SttEnginePort, *, final: bool) -> None:
+        """未送信区間に新しい発話があれば1区間として切り出し、フックに知らせる。
+
+        `_flush_lock` の中で呼ぶ。`trim_before_sample` の評価と
+        `_pending_speech_start_sample` のリセットはロックを取った後に行う。
+        ロック待ちの間に次の発話が始まっても、それは次回の切り出し対象として
+        正しく追跡されるようにするため (待つ前に読むと、その間に上書きされた
+        値を拾ってしまう)。
+        """
+        trim_before_sample = self._pending_speech_start_sample
+        if trim_before_sample is None:
+            return
+        self._pending_speech_start_sample = None
+        chunk_index = await stt_client.flush(
+            trim_before_sample=trim_before_sample, final=final
+        )
+        if chunk_index is not None and self._segment_lifecycle_hook:
+            self._segment_lifecycle_hook.on_segment_cut(self._session_id, chunk_index)
 
     def _on_audio_chunk(self, buffer: bytes) -> None:
         """PCMチャンクをSTTとVADの両方に転送する。
@@ -201,4 +210,4 @@ class AudioPipelineCoordinator:
                 if self._pending_speech_start_sample is None:
                     self._pending_speech_start_sample = start
                     if self._segment_lifecycle_hook:
-                        self._segment_lifecycle_hook.on_speech_start()
+                        self._segment_lifecycle_hook.on_speech_start(self._session_id)

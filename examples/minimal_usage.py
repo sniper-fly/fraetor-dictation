@@ -12,7 +12,7 @@ from dictation import (
     SegmentAccumulator,
     SSEBroadcaster,
     SttEventRelay,
-    TranscriptionQueue,
+    TranscriptionJobRunner,
     create_audio_capture,
     create_stt_engine,
     create_vad,
@@ -67,16 +67,19 @@ def build_recording_session_service(
     )
     accumulator = SegmentAccumulator(broadcaster)
     event_relay = SttEventRelay(app_state, accumulator)
-    transcription_queue = TranscriptionQueue(
-        app_state, accumulator, NoOpSessionFinalizationHook()
+    # 止まったジョブ (手動再試行待ち) を保持する件数は、直近のセッション数で決める
+    transcription_runner = TranscriptionJobRunner(
+        app_state,
+        accumulator,
+        NoOpSessionFinalizationHook(),
+        retained_sessions_fn=lambda: 4,
     )
-    transcription_queue.start()
 
     return RecordingSessionService(
         app_state,
         audio_pipeline,
         event_relay,
-        transcription_queue,
+        transcription_runner,
         max_session_duration_sec_fn=lambda: 600.0,
         silence_timeout_sec_fn=lambda: 120.0,
     )
