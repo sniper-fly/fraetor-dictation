@@ -509,7 +509,7 @@ wheels = [
 
 [[package]]
 name = "fraetor-dictation"
-version = "0.4.0"
+version = "0.5.1"
 source = { editable = "." }
 dependencies = [
     { name = "azure-ai-transcription" },
