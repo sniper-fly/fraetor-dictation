@@ -4,20 +4,13 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
-SttErrorKind = Literal["timeout", "network", "http", "other"]
-
-
-class InterimEvent(BaseModel):
-    """未確定の認識中テキスト(ストリーミングSTTのみ発火)。"""
-
-    type: Literal["interim"] = "interim"
-    text: str
+SttErrorKind = Literal["timeout", "network", "http", "other", "cancelled"]
 
 
 class RecognizedEvent(BaseModel):
     """確定した認識結果テキスト(1区間ごとに1件、空なら発行しない)。
 
-    `chunk_index` はセッション内で0始まりの区間番号。
+    `chunk_index` はカード内で0始まりの区間番号。
     """
 
     type: Literal["recognized"] = "recognized"
@@ -41,7 +34,8 @@ class TranscriptionStalledEvent(BaseModel):
     """自動リトライを打ち切り、手動再試行待ちで止まった通知。
 
     `message` は最後の例外の `str(exc)` の先頭200文字
-    (タイムアウトは `"timeout after {秒}s"`)。
+    (タイムアウトは `"timeout after {秒}s"`)。ユーザーの中止で止まったときは
+    `error_kind="cancelled"`・`message="cancelled"`。
     """
 
     type: Literal["transcription_stalled"] = "transcription_stalled"
@@ -52,6 +46,6 @@ class TranscriptionStalledEvent(BaseModel):
 
 
 SttEvent = Annotated[
-    InterimEvent | RecognizedEvent | SegmentRetryingEvent | TranscriptionStalledEvent,
+    RecognizedEvent | SegmentRetryingEvent | TranscriptionStalledEvent,
     Field(discriminator="type"),
 ]

@@ -48,6 +48,13 @@ class TestSttEvent:
         assert isinstance(event, TranscriptionStalledEvent)
         assert event.status_code == 401
 
+    def test_cancelled_is_an_error_kind(self) -> None:
+        event = TranscriptionStalledEvent(
+            chunk_index=0, error_kind="cancelled", status_code=None, message="cancelled"
+        )
+
+        assert event.error_kind == "cancelled"
+
     def test_unknown_error_kind_is_rejected(self) -> None:
         with pytest.raises(ValidationError):
             TranscriptionStalledEvent(

@@ -24,7 +24,7 @@ class PerSessionStreamCapture(SounddeviceCaptureBase):
 
     def __init__(self, sample_rate: int) -> None:
         super().__init__(sample_rate)
-        self._stream: sd.InputStream | None = None
+        self._stream: sd.RawInputStream | None = None
 
     async def start_recording(self, sink: Callable[[bytes], object]) -> None:
         self._sink = sink
@@ -46,7 +46,7 @@ class PerSessionStreamCapture(SounddeviceCaptureBase):
         self._sink = None
 
     @staticmethod
-    def _close_stream(stream: sd.InputStream) -> None:
+    def _close_stream(stream: sd.RawInputStream) -> None:
         """ストリームを停止して閉じる (ブロッキング。to_thread 経由で呼ぶこと)。"""
         stream.stop()  # type: ignore[no-untyped-call]
         stream.close()  # type: ignore[no-untyped-call]

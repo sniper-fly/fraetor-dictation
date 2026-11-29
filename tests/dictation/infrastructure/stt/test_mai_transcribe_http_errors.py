@@ -1,7 +1,8 @@
 """MAI Transcribe SDK の実HTTPスタック(requests層)で異常応答を受けた場合の振る舞い。
 
 `test_mai_transcribe_client.py` はSDKクライアント自体をモックするのに対し、
-こちらはSDKが実際にHTTPを発行する層を `responses` で差し替える。
+こちらはSDKが実際にHTTPを発行する層を `responses` で差し替え、spec で作った
+クライアントを文字起こし係 (`Transcriber`) から送る。
 `azure-ai-transcription` SDK は `httpx` ではなく `requests` ベースの
 `RequestsTransport` を使うため、`respx` (httpx専用) ではモックできない。
 実クラウド通信もAPIキーも不要なので通常のテストとして実行できる。
@@ -10,9 +11,10 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import re
 import time
-from typing import TYPE_CHECKING
+import wave
 
 import requests
 import responses
@@ -21,43 +23,59 @@ from dictation import (
     MaiSettings,
     SttCredentials,
     SttLatencyHookPort,
-    create_stt_engine,
+    TranscriberConfig,
 )
-from dictation.domain.events import TranscriptionStalledEvent
+from dictation.application.chunk_queue import ChunkQueue
+from dictation.application.transcriber import Transcriber
+from dictation.domain.events import SttEvent, TranscriptionStalledEvent
+from dictation.domain.models import Chunk
 from dictation.domain.stt_settings import SttRetryPolicy
 from dictation.infrastructure.stt.specs import MaiEngineSpec
 
-if TYPE_CHECKING:
-    from dictation import SttEnginePort, SttEvent
-
 _TRANSCRIBE_URL_PATTERN = re.compile(r".*/speechtotext/transcriptions:transcribe.*")
-_SILENCE_PCM = b"\x00\x00" * 1600  # 0.1秒分の無音 (16kHz/16bit/mono)
 _SAMPLE_RATE = 16000
 _CREDS = SttCredentials(mai_endpoint="https://mai.example/", mai_api_key="k")
 
 
-def _make_engine(
-    queue: asyncio.Queue[SttEvent], *, timeout_sec: float = 60.0
-) -> SttEnginePort:
-    # ライブラリ側の再送は待ち時間が長いので行わない (分類と停止だけを見る)
-    return MaiEngineSpec().create(
-        queue,
-        credentials=_CREDS,
-        sample_rate=_SAMPLE_RATE,
-        settings_fn=lambda: MaiSettings(timeout_sec=timeout_sec),
-        retry_policy_fn=lambda: SttRetryPolicy(max_retries=0),
+def _silence_wav() -> bytes:
+    """0.1秒分の無音 (16kHz/16bit/mono) の WAV。"""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(_SAMPLE_RATE)
+        wf.writeframes(b"\x00\x00" * 1600)
+    return buf.getvalue()
+
+
+async def _send_one_chunk(
+    *, timeout_sec: float = 60.0, latency_hook: SttLatencyHookPort | None = None
+) -> list[SttEvent]:
+    """1区間を、再送なし (分類と停止だけを見る) で送り、結果キューの中身を返す。"""
+    client = MaiEngineSpec().create(
+        _CREDS, sample_rate=_SAMPLE_RATE, settings=MaiSettings()
     )
+    chunk_queue = ChunkQueue()
+    chunk_queue.put(Chunk(chunk_index=0, wav=_silence_wav(), phase="stop"))
+    chunk_queue.close()
+    results: asyncio.Queue[SttEvent] = asyncio.Queue()
+    transcriber = Transcriber(
+        chunk_queue=chunk_queue,
+        config=TranscriberConfig(
+            client=client,
+            timeout_sec=timeout_sec,
+            retry=SttRetryPolicy(max_retries=0),
+        ),
+        results=results,
+        latency_hook=latency_hook,
+    )
+    drained = await transcriber.run()
+    assert drained is False
+    assert len(chunk_queue) == 1, "止まった区間はキューに残る"
+    return [results.get_nowait() for _ in range(results.qsize())]
 
 
-async def _run(engine: SttEnginePort) -> None:
-    await engine.start()
-    engine.feed_audio(_SILENCE_PCM)
-    await engine.flush(trim_before_sample=None, final=True)
-    await engine.stop()
-
-
-def _stalled(queue: asyncio.Queue[SttEvent]) -> TranscriptionStalledEvent:
-    events = [queue.get_nowait() for _ in range(queue.qsize())]
+def _stalled(events: list[SttEvent]) -> TranscriptionStalledEvent:
     assert len(events) == 1, events
     assert isinstance(events[0], TranscriptionStalledEvent)
     return events[0]
@@ -69,11 +87,8 @@ class TestErrorResponses:
     ) -> TranscriptionStalledEvent:
         with responses.RequestsMock() as rsps:
             rsps.add(responses.POST, _TRANSCRIBE_URL_PATTERN, status=status, json=body)
-            queue: asyncio.Queue[SttEvent] = asyncio.Queue()
-            engine = _make_engine(queue)
-            await _run(engine)
-        assert engine.is_stalled
-        return _stalled(queue)
+            events = await _send_one_chunk()
+        return _stalled(events)
 
     async def test_unauthorized_response_is_classified_as_http_401(self) -> None:
         """401応答 → 例外は伝播せず、http/401 で止まる"""
@@ -100,11 +115,9 @@ class TestErrorResponses:
                     "SSL: UNEXPECTED_EOF_WHILE_READING"
                 ),
             )
-            queue: asyncio.Queue[SttEvent] = asyncio.Queue()
-            engine = _make_engine(queue)
-            await _run(engine)
+            events = await _send_one_chunk()
 
-        stalled = _stalled(queue)
+        stalled = _stalled(events)
         assert (stalled.error_kind, stalled.status_code) == ("network", None)
         assert "UNEXPECTED_EOF_WHILE_READING" in stalled.message
 
@@ -119,43 +132,19 @@ class TestErrorResponses:
             rsps.add_callback(
                 responses.POST, _TRANSCRIBE_URL_PATTERN, callback=_slow_response
             )
-            queue: asyncio.Queue[SttEvent] = asyncio.Queue()
-            engine = _make_engine(queue, timeout_sec=0.1)
-            await _run(engine)
+            events = await _send_one_chunk(timeout_sec=0.1)
             # asyncio.wait_for のタイムアウトはスレッドの実行自体を中断しないため、
             # バックグラウンドのリクエスト送信が終わるまで待つ
             await asyncio.sleep(0.6)
 
-        stalled = _stalled(queue)
+        stalled = _stalled(events)
         assert stalled.error_kind == "timeout"
         assert stalled.message == "timeout after 0.1s"
 
 
-class TestLegacyFactory:
-    async def test_create_stt_engine_classifies_like_spec(self) -> None:
-        """後方互換ファクトリも同じエンジンで、401 を再送せず止まる"""
-        with responses.RequestsMock() as rsps:
-            rsps.add(responses.POST, _TRANSCRIBE_URL_PATTERN, status=401, json={})
-            queue: asyncio.Queue[SttEvent] = asyncio.Queue()
-            engine = create_stt_engine(
-                queue,
-                endpoint="https://mai.example/",
-                api_key="dummy-key-for-test",
-                sample_rate=_SAMPLE_RATE,
-                locale_fn=lambda: "ja",
-                model_name_fn=lambda: "MAI-Transcribe-2",
-                transcribe_style_fn=lambda: "verbatim",
-                timeout_sec_fn=lambda: 60.0,
-            )
-            await _run(engine)
-            assert len(rsps.calls) == 1
-
-        assert _stalled(queue).status_code == 401
-
-
 class TestLatencyHook:
     async def test_hook_receives_failure_and_exception_is_swallowed(self) -> None:
-        """5xx → succeeded=False で通知され、フックが例外を投げても録音は続く"""
+        """5xx → succeeded=False で通知され、フックが例外を投げても止まらない"""
         calls: list[dict[str, object]] = []
 
         class _Hook(SttLatencyHookPort):
@@ -165,16 +154,9 @@ class TestLatencyHook:
 
         with responses.RequestsMock() as rsps:
             rsps.add(responses.POST, _TRANSCRIBE_URL_PATTERN, status=503, json={})
-            engine = MaiEngineSpec().create(
-                asyncio.Queue(),
-                credentials=_CREDS,
-                sample_rate=_SAMPLE_RATE,
-                settings_fn=MaiSettings,
-                retry_policy_fn=lambda: SttRetryPolicy(max_retries=0),
-                latency_hook=_Hook(),
-            )
-            await _run(engine)
+            events = await _send_one_chunk(latency_hook=_Hook())
 
+        assert _stalled(events).status_code == 503
         assert len(calls) == 1
         assert calls[0]["engine"] == "mai"
         assert calls[0]["phase"] == "stop"

@@ -1,15 +1,34 @@
 from __future__ import annotations
 
-from typing import cast
+import asyncio
+import gc
+import weakref
+from typing import TYPE_CHECKING, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
+import sounddevice
 
 from dictation.infrastructure.audio.persistent_capture import (
     PersistentStreamCapture,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
 _SAMPLE_RATE = 16000
+
+
+class _CyclicStream:
+    """`sd.RawInputStream` と同じく、コールバックでキャプチャと循環参照する。"""
+
+    active = True
+
+    def __init__(self, *, callback: Callable[..., object], **_: object) -> None:
+        self.callback = callback
+
+    def start(self) -> None:
+        pass
 
 
 @patch("dictation.infrastructure.audio.sounddevice_base.sd")
@@ -22,13 +41,13 @@ class TestPersistentStreamCapture:
 
         await capture.start_recording(MagicMock())
 
-        mock_sd.InputStream.assert_called_once_with(
+        mock_sd.RawInputStream.assert_called_once_with(
             samplerate=_SAMPLE_RATE,
             channels=1,
             dtype="int16",
             callback=capture._audio_callback,
         )
-        mock_sd.InputStream.return_value.start.assert_called_once()
+        mock_sd.RawInputStream.return_value.start.assert_called_once()
 
     async def test_stream_reused_across_sessions(self, mock_sd: MagicMock) -> None:
         """常駐ストリーム: セッションをまたいでもストリームを作り直さない"""
@@ -38,7 +57,7 @@ class TestPersistentStreamCapture:
 
         await capture.start_recording(MagicMock())
 
-        mock_sd.InputStream.assert_called_once()
+        mock_sd.RawInputStream.assert_called_once()
 
     async def test_stop_recording_never_stops_or_closes_stream(
         self, mock_sd: MagicMock
@@ -50,24 +69,26 @@ class TestPersistentStreamCapture:
 
         await capture.stop_recording()
 
-        mock_sd.InputStream.return_value.stop.assert_not_called()
-        mock_sd.InputStream.return_value.close.assert_not_called()
+        mock_sd.RawInputStream.return_value.stop.assert_not_called()
+        mock_sd.RawInputStream.return_value.close.assert_not_called()
         assert capture._stream is not None
 
     async def test_open_failure_cleans_up_and_raises(self, mock_sd: MagicMock) -> None:
         """start() 失敗時はストリームを後始末して例外を伝播する"""
-        mock_sd.InputStream.return_value.start.side_effect = RuntimeError("no device")
+        mock_sd.RawInputStream.return_value.start.side_effect = RuntimeError(
+            "no device"
+        )
         capture = PersistentStreamCapture(_SAMPLE_RATE)
 
         with pytest.raises(RuntimeError, match="no device"):
             await capture.start_recording(MagicMock())
 
-        mock_sd.InputStream.return_value.close.assert_called_once()
+        mock_sd.RawInputStream.return_value.close.assert_called_once()
         assert capture._stream is None
 
     async def test_can_retry_after_open_failure(self, mock_sd: MagicMock) -> None:
         """開きそこねた場合、次の start_recording で再試行できる"""
-        mock_sd.InputStream.return_value.start.side_effect = [
+        mock_sd.RawInputStream.return_value.start.side_effect = [
             RuntimeError("no device"),
             None,
         ]
@@ -88,13 +109,13 @@ class TestPersistentStreamCapture:
         await capture.start_recording(MagicMock())
         old_stream = cast("MagicMock", capture._stream)
         old_stream.active = False
-        mock_sd.InputStream.reset_mock()
+        mock_sd.RawInputStream.reset_mock()
         new_stream = MagicMock()
-        mock_sd.InputStream.return_value = new_stream
+        mock_sd.RawInputStream.return_value = new_stream
 
         await capture.start_recording(MagicMock())
 
-        mock_sd.InputStream.assert_called_once()
+        mock_sd.RawInputStream.assert_called_once()
         old_stream.close.assert_not_called()
         old_stream.stop.assert_not_called()
         assert capture._stream is new_stream
@@ -105,9 +126,64 @@ class TestPersistentStreamCapture:
         await capture.start_recording(MagicMock())
         active_stream = cast("MagicMock", capture._stream)
         active_stream.active = True
-        mock_sd.InputStream.reset_mock()
+        mock_sd.RawInputStream.reset_mock()
 
         await capture.start_recording(MagicMock())
 
-        mock_sd.InputStream.assert_not_called()
+        mock_sd.RawInputStream.assert_not_called()
         assert capture._stream is active_stream
+
+
+@patch("dictation.infrastructure.audio.sounddevice_base.sd")
+async def test_stream_survives_after_capture_is_discarded(mock_sd: MagicMock) -> None:
+    """キャプチャを捨てても、開いたストリームは GC で回収されない。
+
+    回収されると cffi のコールバックが解放され、動き続ける CoreAudio の
+    IO スレッドがそれを呼んでプロセスが SIGSEGV で落ちる (E2E で発生)。
+    """
+    mock_sd.RawInputStream = _CyclicStream
+
+    stream_ref = await _open_and_discard_capture()
+    await asyncio.sleep(0)  # to_thread の完了コールバックが手放すまで進める
+    gc.collect()
+
+    assert stream_ref() is not None
+
+
+async def _open_and_discard_capture() -> weakref.ref[_CyclicStream]:
+    """常駐ストリームを開いたキャプチャを、この関数を抜けたら捨てる。"""
+    capture = PersistentStreamCapture(_SAMPLE_RATE)
+    await capture.start_recording(MagicMock())
+    await capture.stop_recording()
+    return weakref.ref(cast("_CyclicStream", capture._stream))
+
+
+@patch("dictation.infrastructure.audio.persistent_capture.atexit")
+@patch("dictation.infrastructure.audio.sounddevice_base.sd", MagicMock())
+async def test_opening_stream_skips_sounddevice_cleanup_at_exit(
+    mock_atexit: MagicMock,
+) -> None:
+    """常駐ストリームを開いたら、終了時に止める sounddevice の後始末を外す。
+
+    残すと終了時の stop()/close() が既知のデッドロックを踏み、プロセスが固まる。
+    """
+    capture = PersistentStreamCapture(_SAMPLE_RATE)
+
+    await capture.start_recording(MagicMock())
+
+    mock_atexit.unregister.assert_called_once_with(sounddevice._exit_handler)
+
+
+@patch("dictation.infrastructure.audio.persistent_capture.atexit")
+@patch("dictation.infrastructure.audio.sounddevice_base.sd")
+async def test_open_failure_keeps_sounddevice_cleanup(
+    mock_sd: MagicMock, mock_atexit: MagicMock
+) -> None:
+    """開きそこねたら後始末は外さない (止めるべきストリームが無いため)。"""
+    mock_sd.RawInputStream.return_value.start.side_effect = RuntimeError("no device")
+    capture = PersistentStreamCapture(_SAMPLE_RATE)
+
+    with pytest.raises(RuntimeError):
+        await capture.start_recording(MagicMock())
+
+    mock_atexit.unregister.assert_not_called()

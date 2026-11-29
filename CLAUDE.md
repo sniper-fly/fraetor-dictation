@@ -19,6 +19,7 @@
 - 依存追加は `pyproject.toml` を直接編集せず `uv add` を使う。`torch`/`torchaudio` はCPU版(`+cpu`)に固定している(`[tool.uv.sources]`)
 - dataclassではなくPydanticの `BaseModel` を使う。必ずテストを書く
 - `tests/__init__.py` を消さない(`tests/dictation` が本物の `dictation` パッケージと名前衝突するため)
+- 実音声E2E(`tests/e2e/`)は実MAI通信(課金)を伴う。1つのタスクにつき、最初の実行と再実行3回(計4回)まではユーザーに確認せず実行してよい。それを超える場合は、それまでの結果と失敗の原因を示して確認を求める。失敗したテストだけの再実行も1回と数える
 
 ## 公開APIの変更はホストに波及する
 

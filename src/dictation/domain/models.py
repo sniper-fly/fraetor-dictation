@@ -1,45 +1,21 @@
-import asyncio
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
-from dictation.domain.events import SttEvent
-from dictation.domain.ports import SttEnginePort
-
-
-class Segment(BaseModel):
-    id: int
-    text: str
+from dictation.domain.ports import SttClientPort
+from dictation.domain.stt_settings import SttRetryPolicy
 
 
 class RecordingSession(BaseModel):
-    """録音中のmutableな実行時状態。"""
+    """1回の録音の基本情報 (確定フックに渡す)。
 
-    id: str
-    segments: list[Segment] = []
-    started_at: datetime
-    target_pane_id: str | None = None
-
-    @property
-    def full_text(self) -> str:
-        return "".join(seg.text for seg in self.segments if seg.text)
-
-
-class TranscriptionJob(BaseModel):
-    """文字起こし待ちの1セッション分のジョブ。
-
-    `SttEnginePort` (ABCインスタンス) と `asyncio.Queue` をフィールドに
-    持つため `arbitrary_types_allowed` が必要。ロジックは持たせず、
-    `TranscriptionJobRunner` に引き渡すデータの入れ物に徹する。
+    区間ごとの文字は持たない (`recognized` イベントでホストが記録する)。
     """
 
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-
-    session: RecordingSession
-    stt_client: SttEnginePort
-    event_queue: asyncio.Queue[SttEvent]
-    timed_out: bool
+    id: str
+    started_at: datetime
+    target_pane_id: str | None = None
 
 
 class SttCredentials(BaseModel):
@@ -54,3 +30,34 @@ class SttCredentials(BaseModel):
     mai_api_key: str = ""
     vertex_sa_info: dict[str, Any] = {}
     vertex_project: str = ""
+
+
+class Chunk(BaseModel):
+    """区切り係が切り出した1区間 (声のある区間だけ)。
+
+    `chunk_index` はカード内で0始まりの区間番号 (`RecognizedEvent.chunk_index`
+    と同じ番号)。`phase` は無音区切りなら `flush`、録音終了時の最後の区間なら
+    `stop` (応答時間フックの `phase` に使う)。
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    chunk_index: int
+    wav: bytes
+    phase: Literal["flush", "stop"]
+
+
+class TranscriberConfig(BaseModel):
+    """文字起こし係が使う設定の写し。
+
+    カード作成時と手動再試行時にホストの `transcriber_config_fn` から1回ずつ
+    受け取り、カードの途中では読み直さない (途中で設定を変えても、送信中の
+    カードには効かない)。`client` は ABC インスタンスのため
+    `arbitrary_types_allowed` が必要。
+    """
+
+    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
+
+    client: SttClientPort
+    timeout_sec: float = Field(gt=0)
+    retry: SttRetryPolicy

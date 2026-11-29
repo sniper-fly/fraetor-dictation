@@ -13,7 +13,13 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from tests.e2e.conftest import build_harness, recognized_texts, run_session
+from tests.e2e.conftest import (
+    build_harness,
+    collect_until,
+    is_end,
+    recognized_texts,
+    run_session,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -30,6 +36,10 @@ _LONG_MAI_TIMEOUT_SEC = 15.0
 
 _TOGGLE_INTERVAL_SEC = 0.5
 _TOGGLE_CYCLES = 3
+# 06 の再生を始めてから中止するまで。最初の文の途中で中止する。
+_CANCEL_AFTER_SEC = 3.0
+# 必ずタイムアウトして止まる短さ (MAI の応答は1秒以上かかる)。
+_STALLING_TIMEOUT_SEC = 0.05
 
 
 class TestRealAudio:
@@ -104,7 +114,7 @@ class TestRealAudio:
         ]
         assert len(recognized) >= 2
         assert len({r["session_id"] for r in recognized}) == 1
-        assert [r["segment_id"] for r in recognized] == list(range(len(recognized)))
+        assert [r["chunk_index"] for r in recognized] == list(range(len(recognized)))
 
     async def test_no_utterance_is_lost_when_flush_overlaps_next_utterance(
         self, file_capture: Callable[[str], FileAudioCapture]
@@ -177,7 +187,7 @@ class TestRealAudio:
             await asyncio.sleep(_TOGGLE_INTERVAL_SEC)
             await harness.service.stop_session()
             await asyncio.sleep(_TOGGLE_INTERVAL_SEC)
-        await harness.transcription_runner.shutdown(timeout=harness.mai_timeout_sec)
+        await harness.service.shutdown(timeout=harness.mai_timeout_sec)
 
         events = []
         while not harness.events_queue.empty():
@@ -187,3 +197,86 @@ class TestRealAudio:
         ]
         assert status == [True, False] * _TOGGLE_CYCLES
         assert not [e for e in events if e["event"] == "error"]
+
+
+def _data(event: dict[str, str]) -> dict[str, object]:
+    data: dict[str, object] = json.loads(event["data"])
+    return data
+
+
+class TestStallAndRetry:
+    async def test_cancel_while_recording_then_retry_finalizes(
+        self, file_capture: Callable[[str], FileAudioCapture]
+    ) -> None:
+        """06: 録音中に中止 → 止まったカード → 再試行で残りの区間を送って確定する"""
+        harness = build_harness(file_capture("06_long_speech.wav"))
+        events: list[dict[str, str]] = []
+        try:
+            await harness.service.start_session()
+            status = _data(await harness.events_queue.get())
+            session_id = str(status["session_id"])
+            await asyncio.sleep(_CANCEL_AFTER_SEC)
+
+            assert await harness.service.cancel_session(session_id)
+            await collect_until(harness, events, is_end, timeout=10)
+
+            assert _data(events[-1]) == {"session_id": session_id, "stalled": True}
+            stalled = [
+                _data(e) for e in events if e["event"] == "transcription_stalled"
+            ]
+            assert [s["error_kind"] for s in stalled] == ["cancelled"]
+            stopped = [_data(e) for e in events if e["event"] == "status"]
+            assert stopped == [
+                {
+                    "recording": False,
+                    "session_id": session_id,
+                    "herdr_send_confirmed": False,
+                }
+            ], "中止でマイクが外れ、停止の status が出る"
+
+            assert await harness.service.retry_session(session_id)
+            await collect_until(
+                harness, events, is_end, timeout=harness.mai_timeout_sec
+            )
+        finally:
+            await harness.service.shutdown(timeout=harness.mai_timeout_sec)
+
+        assert _data(events[-1]) == {
+            "session_id": session_id,
+            "stalled": False,
+            "retried_manually": True,
+        }
+        recognized = [_data(e) for e in events if e["event"] == "recognized"]
+        assert recognized, "中止までの発話が再試行で文字になるはず"
+        assert [r["chunk_index"] for r in recognized] == list(range(len(recognized)))
+        print(f"\n[認識結果] {' / '.join(str(r['text']) for r in recognized)}")
+
+    async def test_stall_by_timeout_then_retry_with_new_settings(
+        self, file_capture: Callable[[str], FileAudioCapture]
+    ) -> None:
+        """04: タイムアウトで止まる → 設定を直して再試行 → 押した時点の設定で確定する"""
+        harness = build_harness(
+            file_capture("04_short_utterance.wav"),
+            settings={"mai_timeout_sec": _STALLING_TIMEOUT_SEC, "max_retries": 0},
+        )
+        events: list[dict[str, str]] = []
+        try:
+            await harness.service.start_session()
+            await collect_until(harness, events, is_end, timeout=30)
+            session_end = _data(events[-1])
+            assert session_end["stalled"] is True
+            stalled = [
+                _data(e) for e in events if e["event"] == "transcription_stalled"
+            ]
+            assert [s["error_kind"] for s in stalled] == ["timeout"]
+
+            harness.settings["mai_timeout_sec"] = 60
+            assert await harness.service.retry_session(str(session_end["session_id"]))
+            await collect_until(harness, events, is_end, timeout=60)
+        finally:
+            await harness.service.shutdown(timeout=60)
+
+        assert _data(events[-1])["retried_manually"] is True
+        texts = recognized_texts(events)
+        assert texts, "再試行で短い発話が認識されるはず"
+        print(f"\n[認識結果] {' / '.join(texts)}")

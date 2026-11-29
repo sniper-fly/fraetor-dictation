@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 from unittest.mock import patch
 
 import pytest
@@ -51,30 +50,21 @@ class TestRegistry:
 
 
 class TestCreate:
-    def test_mai_reads_settings_at_each_create(self) -> None:
-        current = MaiSettings(locale="ja")
+    def test_mai_uses_given_settings_value(self) -> None:
         with patch(
             "dictation.infrastructure.stt.mai_transcribe_client.TranscriptionClient"
         ):
             spec = STT_ENGINE_SPECS["mai"]
             first = spec.create(
-                asyncio.Queue(),
-                credentials=_MAI_CREDS,
-                sample_rate=16000,
-                settings_fn=lambda: current,
-                retry_policy_fn=SttRetryPolicy,
+                _MAI_CREDS, sample_rate=16000, settings=MaiSettings(locale="ja")
             )
-            current = MaiSettings(locale="en")
             second = spec.create(
-                asyncio.Queue(),
-                credentials=_MAI_CREDS,
-                sample_rate=16000,
-                settings_fn=lambda: current,
-                retry_policy_fn=SttRetryPolicy,
+                _MAI_CREDS, sample_rate=16000, settings=MaiSettings(locale="en")
             )
         assert isinstance(first, MaiTranscribeClient)
         assert isinstance(second, MaiTranscribeClient)
         assert (first._locale, second._locale) == ("ja", "en")
+        assert first.engine_name == "mai"
 
     def test_gemini_creates_client(self) -> None:
         with (
@@ -83,40 +73,16 @@ class TestCreate:
                 "dictation.infrastructure.stt.gemini_transcribe_client.service_account"
             ),
         ):
-            engine = STT_ENGINE_SPECS["gemini"].create(
-                asyncio.Queue(),
-                credentials=_VERTEX_CREDS,
-                sample_rate=16000,
-                settings_fn=GeminiSettings,
-                retry_policy_fn=SttRetryPolicy,
+            client = STT_ENGINE_SPECS["gemini"].create(
+                _VERTEX_CREDS, sample_rate=16000, settings=GeminiSettings()
             )
-        assert isinstance(engine, GeminiTranscribeClient)
-
-    def test_passes_retry_policy_fn_and_reads_timeout_at_each_attempt(self) -> None:
-        current = MaiSettings(timeout_sec=30)
-        policy = SttRetryPolicy(max_retries=5, segment_deadline_sec=120)
-        with patch(
-            "dictation.infrastructure.stt.mai_transcribe_client.TranscriptionClient"
-        ):
-            engine = STT_ENGINE_SPECS["mai"].create(
-                asyncio.Queue(),
-                credentials=_MAI_CREDS,
-                sample_rate=16000,
-                settings_fn=lambda: current,
-                retry_policy_fn=lambda: policy,
-            )
-        assert isinstance(engine, MaiTranscribeClient)
-        assert engine._retry_policy_fn() == policy
-        current = MaiSettings(timeout_sec=90)
-        assert engine._timeout_sec_fn() == 90
+        assert isinstance(client, GeminiTranscribeClient)
+        assert client.engine_name == "gemini"
 
     @pytest.mark.parametrize("name", ["mai", "gemini"])
     def test_missing_credentials_raise_value_error(self, name: str) -> None:
+        spec = STT_ENGINE_SPECS[name]
         with pytest.raises(ValueError, match="未設定"):
-            STT_ENGINE_SPECS[name].create(
-                asyncio.Queue(),
-                credentials=SttCredentials(),
-                sample_rate=16000,
-                settings_fn=STT_ENGINE_SPECS[name].settings_model,
-                retry_policy_fn=SttRetryPolicy,
+            spec.create(
+                SttCredentials(), sample_rate=16000, settings=spec.settings_model()
             )

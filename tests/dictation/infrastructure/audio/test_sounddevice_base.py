@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 from unittest.mock import MagicMock, patch
 
-import numpy as np
 import pytest
 
 from dictation.infrastructure.audio.persistent_capture import (
@@ -29,9 +28,7 @@ class TestAudioCallback:
             caplog.at_level(logging.ERROR),
             pytest.raises(RuntimeError, match="boom"),
         ):
-            capture._audio_callback(
-                np.zeros(1, dtype=np.int16), 1, object(), mock_sd.CallbackFlags()
-            )
+            capture._audio_callback(b"\x00\x00", 1, object(), mock_sd.CallbackFlags())
 
         assert "Audio capture sink raised" in caplog.text
 
@@ -44,9 +41,7 @@ class TestAudioCallback:
         mock_sd.CallbackFlags.__bool__ = lambda _self: False
 
         with caplog.at_level(logging.ERROR):
-            capture._audio_callback(
-                np.zeros(1, dtype=np.int16), 1, object(), mock_sd.CallbackFlags()
-            )
+            capture._audio_callback(b"\x00\x00", 1, object(), mock_sd.CallbackFlags())
 
         ok_sink.assert_called_once()
         assert caplog.text == ""

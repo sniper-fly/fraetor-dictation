@@ -22,16 +22,16 @@ from typing import TYPE_CHECKING, NamedTuple
 import pytest
 
 from dictation import (
+    STT_ENGINE_SPECS,
     AppState,
-    AudioPipelineCoordinator,
     FileAudioCapture,
+    MaiSettings,
     RecordingSessionService,
-    SegmentAccumulator,
     SSEBroadcaster,
-    SttEventRelay,
-    TranscriptionJobRunner,
+    SttCredentials,
+    SttRetryPolicy,
+    TranscriberConfig,
     create_audio_capture,
-    create_stt_engine,
     create_vad,
 )
 from tests.fakes import NoOpSessionFinalizationHook
@@ -39,8 +39,7 @@ from tests.fakes import NoOpSessionFinalizationHook
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from dictation import AudioCapturePort, SpeechActivityDetectorPort, SttEnginePort
-    from dictation.domain.events import SttEvent
+    from dictation import AudioCapturePort, SpeechActivityDetectorPort
 
 _ENV_AUDIO_DIR = "FRAETOR_DICTATION_AUDIO_DIR"
 _ENV_ENDPOINT = "FRAETOR_DICTATION_MAI_ENDPOINT"
@@ -53,6 +52,8 @@ _DEFAULTS: dict[str, float] = {
     "silence_timeout_sec": 3,
     "segment_silence_sec": 1.0,
     "mai_timeout_sec": 60,
+    # 自動リトライは、止まる→再試行を確かめるテスト以外では起きない想定
+    "max_retries": 3,
     "vad_threshold": 0.5,
 }
 # 通常の短い音声向けの、session_end を待つ上限。
@@ -85,12 +86,19 @@ def audio_path(wav_filename: str) -> Path:
 
 
 class Harness(NamedTuple):
-    """組み立て済みのサービスと、イベントを受けるキュー。"""
+    """組み立て済みのサービスと、イベントを受けるキュー。
+
+    `settings` は `transcriber_config_fn` が呼ばれた時点で読む値。書き換えると
+    次に作るカード・次の手動再試行から効く。
+    """
 
     service: RecordingSessionService
-    transcription_runner: TranscriptionJobRunner
     events_queue: asyncio.Queue[dict[str, str]]
-    mai_timeout_sec: float
+    settings: dict[str, float]
+
+    @property
+    def mai_timeout_sec(self) -> float:
+        return self.settings["mai_timeout_sec"]
 
 
 def build_harness(
@@ -102,18 +110,20 @@ def build_harness(
     """
     cfg = {**_DEFAULTS, **(settings or {})}
     broadcaster = SSEBroadcaster()
-    app_state = AppState(broadcaster=broadcaster)
+    credentials = SttCredentials(
+        mai_endpoint=os.environ[_ENV_ENDPOINT], mai_api_key=os.environ[_ENV_API_KEY]
+    )
 
-    def stt_engine_factory(queue: asyncio.Queue[SttEvent]) -> SttEnginePort:
-        return create_stt_engine(
-            queue,
-            endpoint=os.environ[_ENV_ENDPOINT],
-            api_key=os.environ[_ENV_API_KEY],
+    def transcriber_config_fn() -> TranscriberConfig:
+        client = STT_ENGINE_SPECS["mai"].create(
+            credentials,
             sample_rate=_SAMPLE_RATE,
-            locale_fn=lambda: "ja",
-            model_name_fn=lambda: "MAI-Transcribe-2",
-            transcribe_style_fn=lambda: "verbatim",
-            timeout_sec_fn=lambda: cfg["mai_timeout_sec"],
+            settings=MaiSettings(transcribe_style="verbatim"),
+        )
+        return TranscriberConfig(
+            client=client,
+            timeout_sec=cfg["mai_timeout_sec"],
+            retry=SttRetryPolicy(max_retries=int(cfg["max_retries"])),
         )
 
     def vad_factory() -> SpeechActivityDetectorPort:
@@ -121,29 +131,46 @@ def build_harness(
             sample_rate=_SAMPLE_RATE, threshold_fn=lambda: cfg["vad_threshold"]
         )
 
-    accumulator = SegmentAccumulator(broadcaster)
-    transcription_runner = TranscriptionJobRunner(
-        app_state,
-        accumulator,
-        NoOpSessionFinalizationHook(),
-        retained_sessions_fn=lambda: 1,
-    )
     service = RecordingSessionService(
-        app_state,
-        AudioPipelineCoordinator(
-            audio_capture,
-            stt_engine_factory,
-            vad_factory,
-            segment_silence_sec_fn=lambda: cfg["segment_silence_sec"],
-        ),
-        SttEventRelay(app_state, accumulator),
-        transcription_runner,
+        app_state=AppState(broadcaster=broadcaster),
+        audio_capture=audio_capture,
+        vad_factory=vad_factory,
+        broadcaster=broadcaster,
+        finalization_hook=NoOpSessionFinalizationHook(),
+        transcriber_config_fn=transcriber_config_fn,
+        retained_count_fn=lambda: 1,
+        segment_silence_sec_fn=lambda: cfg["segment_silence_sec"],
         max_session_duration_sec_fn=lambda: cfg["max_session_duration_sec"],
         silence_timeout_sec_fn=lambda: cfg["silence_timeout_sec"],
+        sample_rate=_SAMPLE_RATE,
     )
-    return Harness(
-        service, transcription_runner, broadcaster.subscribe(), cfg["mai_timeout_sec"]
-    )
+    return Harness(service, broadcaster.subscribe(), cfg)
+
+
+async def collect_until(
+    harness: Harness,
+    events: list[dict[str, str]],
+    done: Callable[[dict[str, str]], bool],
+    *,
+    timeout: float,
+) -> None:
+    """`done` を満たすイベントが届くまで `events` に集める。
+
+    届かなければ `TimeoutError`。
+    """
+
+    async def collect() -> None:
+        while True:
+            event = await harness.events_queue.get()
+            events.append(event)
+            if done(event):
+                return
+
+    await asyncio.wait_for(collect(), timeout=timeout)
+
+
+def is_end(event: dict[str, str]) -> bool:
+    return event["event"] in ("session_end", "error")
 
 
 async def run_session(
@@ -158,20 +185,11 @@ async def run_session(
     """
     harness = build_harness(audio_capture, settings)
     events: list[dict[str, str]] = []
-
-    async def collect() -> None:
-        while True:
-            event = await harness.events_queue.get()
-            events.append(event)
-            if event["event"] in ("session_end", "error"):
-                return
-
     try:
         await harness.service.start_session()
-        await asyncio.wait_for(collect(), timeout=session_end_wait_sec)
+        await collect_until(harness, events, is_end, timeout=session_end_wait_sec)
     finally:
-        await harness.service.stop_session()
-        await harness.transcription_runner.shutdown(timeout=harness.mai_timeout_sec)
+        await harness.service.shutdown(timeout=harness.mai_timeout_sec)
     return events
 
 

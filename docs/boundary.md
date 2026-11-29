@@ -27,16 +27,16 @@
 
 | 種類 | 置き場所 | 具体例 |
 |---|---|---|
-| 録音セッションのライフサイクル、タイムアウト、キュー処理 | ライブラリ | `RecordingSessionService`, `TranscriptionJobRunner` |
-| 無音区切り・発話検出・STTへの送信制御(区間の直列送信、自動リトライ、失敗区間の保持と再送) | ライブラリ | `AudioPipelineCoordinator`, `SegmentSilenceMonitor`, `BatchWavSttEngine`, `SttRetryPolicy` |
-| 音声入力デバイス、STTエンジン、VADの実装 | ライブラリ | `sounddevice`実装, `MaiTranscribeClient`, `SileroSpeechActivityDetector` |
-| STTイベント型、セグメント、セッションのモデル | ライブラリ | `InterimEvent`, `RecognizedEvent`, `RecordingSession` |
+| 録音セッションのライフサイクル、タイムアウト、カード(1回の録音)の管理 | ライブラリ | `RecordingSessionService`, `CardRegistry` |
+| 無音区切り・発話検出・STTへの送信制御(区間の直列送信、自動リトライ、中止、止まった音声の保持と再送) | ライブラリ | `SegmentCutter`, `SegmentSilenceMonitor`, `ChunkQueue`, `Transcriber`, `StalledCardRetention`, `SttRetryPolicy` |
+| 音声入力デバイス、STTクライアント、VADの実装 | ライブラリ | `sounddevice`実装, `MaiTranscribeClient`, `GeminiTranscribeClient`, `SileroSpeechActivityDetector` |
+| STTイベント型、区間、セッション、設定の写しのモデル | ライブラリ | `RecognizedEvent`, `TranscriptionStalledEvent`, `Chunk`, `RecordingSession`, `TranscriberConfig` |
 | SSEによる逐次配信 | ライブラリ | `SSEBroadcaster` |
-| **拡張点の「口」(ポートのABC)** | ライブラリ | `SegmentLifecycleHookPort`, `SessionFinalizationHookPort` |
+| **拡張点の「口」(ポートのABC)** | ライブラリ | `RecognizedTextTransformPort`, `SessionFinalizationHookPort`, `SttClientPort` |
 | **拡張点の「中身」(ポートの実装)** | **ホスト** | `IntentTranslationDictationAdapter`, `DictationSessionFinalizationAdapter` |
 | 設定値の保存・編集UI・設定ファイル | ホスト | `DynamicSettings`, `JsoncSettingsRepository` |
 | 資格情報の取得(SSM、環境変数、`.env`) | ホスト | `secrets_loader.py` |
-| 認識結果の永続化・履歴・クリップボード | ホスト | `transcript_history` |
+| 認識結果の永続化・履歴・区間ごとの文字の記録・クリップボード | ホスト | `transcript_history`, `SegmentRecorder` |
 | 認識結果の後処理(校正、翻訳、要約、送信) | ホスト | `proofreading`, `intent_translation`, Herdr連携 |
 | HTTPルート、画面、DIコンテナでの組み立て | ホスト | `presentation/`, `containers.py` |
 
@@ -50,12 +50,12 @@
 
 ## ホストが守る制約
 
-1. **層の公開口(`dictation.domain.ports`、`dictation.application.*`、各`infrastructure`のfactory)を経由して使う。** ホスト側のimport-linterが「PresentationはInfrastructure具象を直接importしない」を検証できるよう、`dictation/__init__.py` 経由の一括importは使わない(`__init__.py` が全層を再exportするため、層分離の検証が無効になる)。ファクトリ(`create_stt_engine`等)を経由し、`MaiTranscribeClient`のような具象クラスを直接importしない。
+1. **層の公開口(`dictation.domain.ports`、`dictation.application.*`、各`infrastructure`のfactory、`STT_ENGINE_SPECS`)を経由して使う。** ホスト側のimport-linterが「PresentationはInfrastructure具象を直接importしない」を検証できるよう、`dictation/__init__.py` 経由の一括importは使わない(`__init__.py` が全層を再exportするため、層分離の検証が無効になる)。ファクトリ(`create_audio_capture`、`STT_ENGINE_SPECS[name].create` 等)を経由し、`MaiTranscribeClient`のような具象クラスを直接importしない。
    - **例外: 次の2箇所は、ライブラリが公開口(`from dictation import X`、`__all__`)に明示的に含めている名前に限り、`from dictation import X` で使ってよい。**
      - **コンポジションルート**(ホストの `containers.py` 等のDI組み立て役)。「どの実装を使うか」を決めて部品を組み立てるのが役割のため。
      - **テストコード**。
    - 公開口の具象の現状: `FileAudioCapture`(マイクの代わりにWAVを読み、`set_wav_path()` でファイルを切り替えられるE2E用の差し替え部品)と `SSEBroadcaster`(設定も外部依存もないインメモリのSSE配信器。フェイクを自作するより本物を使う方が自然)。何を公開するかはライブラリ側が決める。
-   - **公開口に含まれていない名前は、組み立て役でもテストでも使わない。** `MaiTranscribeClient` 等の本番の実装詳細はファクトリ(`create_stt_engine` 等)経由で使う。`dictation.infrastructure.xxx` のような内部パスの直接importも使わない(内部の配置変更で壊れるため)。
+   - **公開口に含まれていない名前は、組み立て役でもテストでも使わない。** `MaiTranscribeClient` 等の本番の実装詳細はファクトリ(`STT_ENGINE_SPECS[name].create` 等)経由で使う。`dictation.infrastructure.xxx` のような内部パスの直接importも使わない(内部の配置変更で壊れるため)。
    - **補足: 上の2箇所以外(Presentation層・ユースケース・アダプタ等)では `from dictation import X` を使わない。** `__init__.py` が全層を再exportするため、import-linterの層分離検証が無効になる。層の公開口(`dictation.domain.ports`、`dictation.application.*`、ファクトリ)を使う。
 2. **テストでライブラリの内部属性(`_locale` 等のアンダースコア付き)を検証しない。** ライブラリ内部の振る舞い(生成時に設定が反映されるか等)はライブラリ側のテストで検証する。ホスト側のテストが検証するのは、「ホストの値が正しくライブラリへ配線されているか」だけ(例: ファクトリへ渡す関数が、ホストの設定の最新値を返すか)。
 3. **ライブラリの内部実装を継承・上書き・monkeypatchしない。** 振る舞いを変えたいときはポートを実装する。足りなければライブラリに「口」を足す。
@@ -111,12 +111,16 @@
   → フロー1に該当(Fraetorにしか意味がない)。ライブラリには `SessionFinalizationHookPort` という「口」だけを置き、`FinalizedSession` への変換と保存は Fraetor の `DictationSessionFinalizationAdapter` が持つ。
 - **設定画面で無音区切りの秒数を変えたい**
   → 設定の保存・UIはホスト。ライブラリは `segment_silence_sec_fn: Callable[[], float]` を受け取るだけ。
-- **別のSTTエンジン(例: 真のストリーミングSTT)を追加したい**
-  → フロー4に該当(録音パイプライン自体)。`SttEnginePort` の実装としてライブラリに追加する。どのホストでも使える。
+- **別のSTTエンジンを追加したい**
+  → フロー4に該当(録音パイプライン自体)。WAV を1回送って文字を返す `SttClientPort` の実装と、その設定・生成を表す `SttEngineSpecPort` の実装をライブラリに追加し、`STT_ENGINE_SPECS` に登録する。どのホストでも使える。
 - **認識結果を画面内容で翻訳したい(意図翻訳)**
   → フロー1に該当(Fraetorの機能)。ライブラリの `RecognizedTextTransformPort` の中身として Fraetor 側に書く。
 - **STT の送信が通信エラー等で失敗したとき、自動で再送し、ダメなら手動で再試行したい**
-  → 自動リトライ・失敗区間の音声の保持と再送・保持件数から外れたジョブの破棄は、どのホストでも同じ録音パイプラインの振る舞い(フロー4)なのでライブラリ(`BatchWavSttEngine`、`TranscriptionJobRunner.retry()`)。リトライ回数・上限時間・保持件数の値はホストの設定として `Callable` で渡す(`retry_policy_fn`、`retained_sessions_fn`)。再試行ボタン・失敗表示・エラートースト・手動再試行で成功した後の Herdr 送信の扱いは、ホストの UI・業務ルール(フロー1)なので Fraetor に置く。
+  → 区間の直列送信・自動リトライ・止まったカードの音声の保持と再送・保持数から外れたカードの破棄は、どのホストでも同じ録音パイプラインの振る舞い(フロー4)なのでライブラリ(`Transcriber`、`StalledCardRetention`、`RecordingSessionService.retry_session()`)。リトライ回数・上限時間・タイムアウト・保持数の値はホストの設定で、ライブラリは `transcriber_config_fn`(呼ばれた時点の設定で `TranscriberConfig` を作る)と `retained_count_fn` で受け取るだけ。ライブラリは画面のカード数を知らないため、保持数は画面の表示ブロック数とは別の値としてホストが決める。再試行ボタン・失敗表示・エラートースト・手動再試行で成功した後の Herdr 送信の扱いは、ホストの UI・業務ルール(フロー1)なので Fraetor に置く。
+- **遅い通信を待たずにやめて、別のエンジンでやり直したい**
+  → 中止(送信中の通信を見捨てて送れていない区間を残す)と、押した時点の設定での再試行は録音パイプラインの振る舞い(フロー4)なのでライブラリ(`cancel_session()`、`retry_session()`)。再試行で Gemini に切り替えるかどうかはホストの設定で決まり、ライブラリは再試行時に `transcriber_config_fn` を呼び直すだけ。[中止]ボタンと「中止しました」の表示は Fraetor に置く。
+- **履歴に区間ごとの文字(segments)を残したい**
+  → ライブラリは文字を記録しない。`recognized {session_id, chunk_index, text}` を区間の順に配信するだけ。区間ごとの記録と履歴への保存は、Fraetor にしか意味がない保存形式(フロー1)なので Fraetor の区間の記録係(`SegmentRecorder`)が拡声器を購読して持つ。確定フックに渡す `RecordingSession` も基本情報(id・開始時刻・送信先)だけにしている。
 - **Tanakahnでも「録音の開始/終了をタイマーに連動させたい」**
   → 開始・終了の呼び出しはホストのユースケース。ライブラリは `RecordingSessionService.start_session()/stop_session()` を提供済みなので、タイマーとの連動はTanakahn側に書く。
 
